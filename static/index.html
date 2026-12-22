@@ -54,7 +54,11 @@
 
     <script defer src="/static/peak.js?v=20260201-02"></script>
     <script defer src="/static/image-processing.js?v=20260201-02"></script>
-    <script defer src="/static/main.js?v=20261103-07"></script>
+    <script type="module">
+      import { dragAndDrop } from '/static/vendor/formkit-drag-and-drop/index.mjs?v=20261222-06';
+      window.nelouraDragAndDrop = dragAndDrop;
+    </script>
+    <script defer src="/static/main.js?v=20261222-14"></script>
     <script defer src="/static/coords_overlay.js?v=20261103-06"></script>
     <script defer src="/static/sed.js?v=20260201-02"></script>
     <script defer src="/static/plotter.js?v=20260529-03"></script>

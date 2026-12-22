@@ -1,0 +1,92 @@
+{
+  "name": "@formkit/drag-and-drop",
+  "version": "0.9.0",
+  "description": "Drag and drop package.",
+  "main": "./index.cjs",
+  "types": "./index.d.cts",
+  "type": "module",
+  "scripts": {
+    "tests": "cd tests && pnpm run dev",
+    "tests-frameworks": "cd tests-frameworks && pnpm run dev",
+    "docs": "cd docs && pnpm run dev",
+    "build": "jiti build.ts",
+    "release": "npx bumpp && git push --follow-tags",
+    "lint": "eslint ."
+  },
+  "packages": [],
+  "keywords": [],
+  "author": "Sasha Milenkovic <sasha@formkit.com>",
+  "license": "MIT",
+  "homepage": "https://drag-and-drop.formkit.com",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/formkit/drag-and-drop.git"
+  },
+  "bugs": {
+    "url": "https://github.com/formkit/drag-and-drop/issues"
+  },
+  "peerDependencies": {
+    "@marko/runtime-tags": ">=6.0.166"
+  },
+  "peerDependenciesMeta": {
+    "@marko/runtime-tags": {
+      "optional": true
+    }
+  },
+  "exports": {
+    "./vue": {
+      "require": {
+        "types": "./vue/index.d.cts",
+        "default": "./vue/index.cjs"
+      },
+      "import": {
+        "types": "./vue/index.d.ts",
+        "default": "./vue/index.mjs"
+      }
+    },
+    "./react": {
+      "require": {
+        "types": "./react/index.d.cts",
+        "default": "./react/index.cjs"
+      },
+      "import": {
+        "types": "./react/index.d.ts",
+        "default": "./react/index.mjs"
+      }
+    },
+    "./solid": {
+      "require": {
+        "types": "./solid/index.d.cts",
+        "default": "./solid/index.cjs"
+      },
+      "import": {
+        "types": "./solid/index.d.ts",
+        "default": "./solid/index.mjs"
+      }
+    },
+    "./svelte": {
+      "require": {
+        "types": "./svelte/index.d.cts",
+        "default": "./svelte/index.cjs"
+      },
+      "import": {
+        "types": "./svelte/index.d.ts",
+        "default": "./svelte/index.mjs"
+      }
+    },
+    "./marko": {
+      "import": "./tags/dnd.marko",
+      "default": "./tags/dnd.marko"
+    },
+    ".": {
+      "require": {
+        "types": "./index.d.cts",
+        "default": "./index.cjs"
+      },
+      "import": {
+        "types": "./index.d.ts",
+        "default": "./index.mjs"
+      }
+    }
+  }
+}

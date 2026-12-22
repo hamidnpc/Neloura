@@ -16523,7 +16523,247 @@ function getHistogramPixelDataSource() {
     });
 }
 // Add this function to static/main.js
-async function fetchRgbCutouts(ra, dec, catalogName, galaxyName = "UnknownGalaxy") {
+const RGB_CUTOUT_FILTER_CONTROLS = [
+    { key: 'hst_r', label: 'HST R', group: 'HST' },
+    { key: 'hst_g', label: 'HST G', group: 'HST' },
+    { key: 'hst_b', label: 'HST B', group: 'HST' },
+    { key: 'nircam_r', label: 'NIRCam R', group: 'NIRCam' },
+    { key: 'nircam_g', label: 'NIRCam G', group: 'NIRCam' },
+    { key: 'nircam_b', label: 'NIRCam B', group: 'NIRCam' },
+    { key: 'miri_r', label: 'MIRI R', group: 'MIRI' },
+    { key: 'miri_g', label: 'MIRI G', group: 'MIRI' },
+    { key: 'miri_b', label: 'MIRI B', group: 'MIRI' },
+    { key: 'ha', label: 'Ha', group: 'Ha' }
+];
+const RGB_CUTOUT_PANELS = [
+    { id: 'hst', defaultTitle: 'HST', groupName: 'HST', keys: ['hst_r', 'hst_g', 'hst_b'] },
+    { id: 'nircam', defaultTitle: 'NIRCam', groupName: 'NIRCam', keys: ['nircam_r', 'nircam_g', 'nircam_b'] },
+    { id: 'miri', defaultTitle: 'MIRI', groupName: 'MIRI', keys: ['miri_r', 'miri_g', 'miri_b'] },
+    { id: 'ha', defaultTitle: 'H-alpha', groupName: 'H-alpha', keys: ['ha'] }
+];
+const RGB_CUTOUT_PANEL_IDS = RGB_CUTOUT_PANELS.map((panel) => panel.id);
+const RGB_CUTOUT_CONTENT_WIDTH = 'min(100%, 1040px)';
+let rgbCutoutPopupState = null;
+let rgbCutoutRegenInFlight = false;
+let rgbCutoutPanelOrderSyncing = false;
+
+function rgbCutoutFilterLabel(filterName) {
+    const value = String(filterName || '').trim();
+    if (!value) return '';
+    return value.toUpperCase() === 'HA' ? 'H-alpha' : value;
+}
+
+function rgbCutoutAvailableFilterOptions(availableFilters, selectedFilters) {
+    const options = [];
+    const seen = new Set();
+    (Array.isArray(availableFilters) ? availableFilters : []).forEach((entry) => {
+        const filterName = String((entry && (entry.filter || entry.label)) || entry || '').trim();
+        if (!filterName || seen.has(filterName)) return;
+        seen.add(filterName);
+        options.push({
+            filter: filterName,
+            label: (entry && entry.label) ? String(entry.label) : rgbCutoutFilterLabel(filterName)
+        });
+    });
+    Object.values(selectedFilters || {}).forEach((filterName) => {
+        const value = String(filterName || '').trim();
+        if (!value || seen.has(value)) return;
+        seen.add(value);
+        options.push({ filter: value, label: rgbCutoutFilterLabel(value) });
+    });
+    return options;
+}
+
+function setRgbCutoutDropdownsDisabled(disabled) {
+    const popup = document.getElementById('rgb-cutout-popup');
+    if (!popup) return;
+    popup.querySelectorAll('select[data-rgb-filter-key], input[data-rgb-cutout-control], input[data-rgb-panel-title]').forEach((control) => {
+        control.disabled = !!disabled;
+    });
+}
+
+function rgbCutoutPanelById(panelId) {
+    return RGB_CUTOUT_PANELS.find((panel) => panel.id === panelId) || null;
+}
+
+function rgbCutoutNormalizePanelOrder(order) {
+    const next = [];
+    (Array.isArray(order) ? order : String(order || '').split(',')).forEach((value) => {
+        const key = String(value || '').trim().toLowerCase().replace(/h[_-]?alpha/, 'ha');
+        if (RGB_CUTOUT_PANEL_IDS.includes(key) && !next.includes(key)) next.push(key);
+    });
+    RGB_CUTOUT_PANEL_IDS.forEach((panelId) => {
+        if (!next.includes(panelId)) next.push(panelId);
+    });
+    return next;
+}
+
+function rgbCutoutNormalizePanelTitles(titles) {
+    const src = titles && typeof titles === 'object' ? titles : {};
+    const next = {};
+    RGB_CUTOUT_PANELS.forEach((panel) => {
+        const value = String(src[panel.id] || '').replace(/\s+/g, ' ').trim();
+        next[panel.id] = (value || panel.defaultTitle).slice(0, 40);
+    });
+    return next;
+}
+
+function rgbCutoutDefaultFilterLabels(selectedFilters, existingLabels) {
+    const labels = {};
+    RGB_CUTOUT_FILTER_CONTROLS.forEach((control) => {
+        const selected = String((selectedFilters || {})[control.key] || '').trim();
+        const existing = String((existingLabels || {})[control.key] || '').trim();
+        labels[control.key] = existing || rgbCutoutFilterLabel(selected);
+    });
+    return labels;
+}
+
+function rgbCutoutPopupOverrides() {
+    if (!rgbCutoutPopupState) return {};
+    return {
+        filterLabels: rgbCutoutPopupState.filterLabels,
+        style: rgbCutoutPopupState.style,
+        panelOrder: rgbCutoutPopupState.panelOrder,
+        panelTitles: rgbCutoutPopupState.panelTitles
+    };
+}
+
+function reorderRgbCutoutPanelElements(parent, order) {
+    if (!parent) return;
+    rgbCutoutNormalizePanelOrder(order).forEach((panelId) => {
+        const node = parent.querySelector(`[data-rgb-panel-id="${panelId}"]`);
+        if (node) parent.appendChild(node);
+    });
+}
+
+function applyRgbCutoutPanelOrder(nextOrder) {
+    if (!rgbCutoutPopupState) return;
+    const order = rgbCutoutNormalizePanelOrder(nextOrder);
+    rgbCutoutPopupState.panelOrder = order;
+    const popup = document.getElementById('rgb-cutout-popup');
+    if (!popup) return;
+    rgbCutoutPanelOrderSyncing = true;
+    reorderRgbCutoutPanelElements(popup.querySelector('[data-rgb-filter-bar]'), order);
+    reorderRgbCutoutPanelElements(popup.querySelector('[data-rgb-mosaic]'), order);
+    rgbCutoutPanelOrderSyncing = false;
+}
+
+function bindRgbCutoutDragAndDrop(parent) {
+    if (!parent || typeof window.nelouraDragAndDrop !== 'function') return;
+    window.nelouraDragAndDrop({
+        parent,
+        getValues: () => (rgbCutoutPopupState && rgbCutoutPopupState.panelOrder
+            ? rgbCutoutPopupState.panelOrder.slice()
+            : RGB_CUTOUT_PANEL_IDS.slice()),
+        setValues: (newValues) => {
+            if (rgbCutoutPanelOrderSyncing) return;
+            applyRgbCutoutPanelOrder(newValues);
+        },
+        config: {
+            dragHandle: '.rgb-drag-handle',
+            ignoreFrom: 'input, select, textarea, button'
+        }
+    });
+}
+
+function rgbCutoutBuildEndpointUrl(ra, dec, catalogName, galaxyName, selectedFilters, popupOverrides, hideTitles) {
+    let endpointUrl = `/generate-rgb-cutouts/?ra=${ra}&dec=${dec}&catalog_name=${encodeURIComponent(catalogName)}`;
+    if (galaxyName && galaxyName !== "UnknownGalaxy") {
+        endpointUrl += `&galaxy_name=${encodeURIComponent(galaxyName)}`;
+    }
+    if (selectedFilters && typeof selectedFilters === 'object') {
+        RGB_CUTOUT_FILTER_CONTROLS.forEach((control) => {
+            const value = selectedFilters[control.key];
+            if (value) {
+                endpointUrl += `&${encodeURIComponent(control.key)}=${encodeURIComponent(value)}`;
+            }
+        });
+    }
+    const overrideState = popupOverrides && typeof popupOverrides === 'object' ? popupOverrides : {};
+    const style = overrideState.style && typeof overrideState.style === 'object' ? overrideState.style : {};
+    if (style.cutout_size != null && style.cutout_size !== '') {
+        endpointUrl += `&cutout_size=${encodeURIComponent(style.cutout_size)}`;
+    }
+    if (style.marker_size != null && style.marker_size !== '') {
+        endpointUrl += `&marker_size=${encodeURIComponent(style.marker_size)}`;
+    }
+    if (style.marker_edge_color) {
+        endpointUrl += `&marker_edge_color=${encodeURIComponent(style.marker_edge_color)}`;
+    }
+    if (style.title_font_size != null && style.title_font_size !== '') {
+        endpointUrl += `&title_font_size=${encodeURIComponent(style.title_font_size)}`;
+    }
+    const panelOrder = rgbCutoutNormalizePanelOrder(overrideState.panelOrder);
+    endpointUrl += `&panel_order=${encodeURIComponent(panelOrder.join(','))}`;
+    const panelTitles = rgbCutoutNormalizePanelTitles(overrideState.panelTitles);
+    RGB_CUTOUT_PANEL_IDS.forEach((panelId) => {
+        endpointUrl += `&${encodeURIComponent(panelId + '_title')}=${encodeURIComponent(panelTitles[panelId])}`;
+    });
+    if (hideTitles) endpointUrl += '&hide_titles=true';
+    return endpointUrl;
+}
+
+function sliceRgbCutoutMosaic(image, panelOrder) {
+    const width = image.naturalWidth || image.width;
+    const height = image.naturalHeight || image.height;
+    const order = rgbCutoutNormalizePanelOrder(panelOrder);
+    const panelWidth = Math.floor(width / order.length);
+    const slices = {};
+    order.forEach((panelId, index) => {
+        const canvas = document.createElement('canvas');
+        const sliceWidth = index === order.length - 1 ? (width - panelWidth * index) : panelWidth;
+        canvas.width = sliceWidth;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(image, panelWidth * index, 0, sliceWidth, height, 0, 0, sliceWidth, height);
+        slices[panelId] = canvas.toDataURL('image/png');
+    });
+    return slices;
+}
+
+function rgbCutoutNormalizeStyle(style) {
+    const src = style && typeof style === 'object' ? style : {};
+    const cutoutSize = Number(src.cutout_size);
+    const markerSize = Number(src.marker_size);
+    const titleFontSize = Number(src.title_font_size);
+    const color = String(src.marker_edge_color || '#ff0000').trim() || '#ff0000';
+    return {
+        cutout_size: Number.isFinite(cutoutSize) && cutoutSize > 0 ? cutoutSize : 7.5,
+        marker_size: Number.isFinite(markerSize) && markerSize > 0 ? markerSize : 0.67,
+        marker_edge_color: color,
+        title_font_size: Number.isFinite(titleFontSize) && titleFontSize > 0 ? Math.min(36, Math.max(6, titleFontSize)) : 11
+    };
+}
+
+const RGB_CUTOUT_UI_FONT = "'Raleway', sans-serif";
+const RGB_CUTOUT_UI_TEXT = '#f9fafb';
+const RGB_CUTOUT_UI_MUTED = 'rgba(249, 250, 251, 0.82)';
+const RGB_CUTOUT_UI_BORDER = '1px solid rgba(255, 255, 255, 0.16)';
+const RGB_CUTOUT_UI_BG = 'rgba(255, 255, 255, 0.08)';
+const RGB_CUTOUT_UI_PANEL = 'rgba(18, 18, 20, 0.58)';
+
+let rgbCutoutRegenTimer = null;
+function regenerateRgbCutoutPopup() {
+    if (rgbCutoutRegenInFlight || !rgbCutoutPopupState) return;
+    fetchRgbCutouts(
+        rgbCutoutPopupState.ra,
+        rgbCutoutPopupState.dec,
+        rgbCutoutPopupState.catalogName,
+        rgbCutoutPopupState.galaxyName,
+        rgbCutoutPopupState.selectedFilters,
+        rgbCutoutPopupOverrides()
+    );
+}
+
+function scheduleRgbCutoutRegen() {
+    if (rgbCutoutRegenTimer) clearTimeout(rgbCutoutRegenTimer);
+    rgbCutoutRegenTimer = setTimeout(() => {
+        rgbCutoutRegenTimer = null;
+        regenerateRgbCutoutPopup();
+    }, 350);
+}
+
+async function fetchRgbCutouts(ra, dec, catalogName, galaxyName = "UnknownGalaxy", selectedFilters = null, popupOverrides = null) {
     if (typeof ra === 'undefined' || typeof dec === 'undefined' || !catalogName) {
         showNotification("RA, Dec, or Catalog Name is missing. Cannot generate RGB cutouts.", 3000, "error");
         console.error("RGB Cutouts: Missing parameters", { ra, dec, catalogName });
@@ -16533,10 +16773,24 @@ async function fetchRgbCutouts(ra, dec, catalogName, galaxyName = "UnknownGalaxy
     showNotification(true, "Generating RGB panels...");
     console.log(`Fetching RGB cutouts for RA: ${ra}, Dec: ${dec}, Catalog: ${catalogName}, Galaxy: ${galaxyName}`);
 
-    let endpointUrl = `/generate-rgb-cutouts/?ra=${ra}&dec=${dec}&catalog_name=${encodeURIComponent(catalogName)}`;
-    if (galaxyName && galaxyName !== "UnknownGalaxy") {
-        endpointUrl += `&galaxy_name=${encodeURIComponent(galaxyName)}`;
-    }
+    const overrideState = popupOverrides && typeof popupOverrides === 'object' ? popupOverrides : {};
+    const filterLabels = overrideState.filterLabels && typeof overrideState.filterLabels === 'object'
+        ? overrideState.filterLabels
+        : {};
+    const style = overrideState.style && typeof overrideState.style === 'object' ? overrideState.style : {};
+    const endpointUrl = rgbCutoutBuildEndpointUrl(
+        ra,
+        dec,
+        catalogName,
+        galaxyName,
+        selectedFilters,
+        overrideState,
+        true
+    );
+
+    const keepPopupOpen = !!document.getElementById('rgb-cutout-popup');
+    if (keepPopupOpen) setRgbCutoutDropdownsDisabled(true);
+    rgbCutoutRegenInFlight = true;
 
     try {
         const response = await apiFetch(endpointUrl);
@@ -16548,7 +16802,19 @@ async function fetchRgbCutouts(ra, dec, catalogName, galaxyName = "UnknownGalaxy
 
         if (data.url) {
             console.log("RGB cutouts generated:", data);
-            displayRgbCutoutImage(data.url, data.filename, data.data_found_summary, "RGB Cutout Panels");
+            displayRgbCutoutImage(data.url, data.filename, data.data_found_summary, "RGB Cutout Panels", {
+                ra,
+                dec,
+                catalogName,
+                galaxyName: data.galaxy_name || galaxyName,
+                selectedFilters: data.selected_filters || selectedFilters || {},
+                availableFilters: data.available_filters || [],
+                filterLabels: data.filter_labels || filterLabels,
+                style: data.style || style,
+                panelOrder: data.panel_order || overrideState.panelOrder,
+                panelTitles: data.panel_titles || overrideState.panelTitles,
+                preserveView: keepPopupOpen
+            });
         } else {
             throw new Error("Received success, but no image URL in response for RGB cutouts.");
         }
@@ -16556,7 +16822,9 @@ async function fetchRgbCutouts(ra, dec, catalogName, galaxyName = "UnknownGalaxy
     } catch (error) {
         console.error("Error fetching RGB cutouts:", error);
         showNotification(`Error: ${error.message}`, 4000, "error");
+        setRgbCutoutDropdownsDisabled(false);
     } finally {
+        rgbCutoutRegenInFlight = false;
         showNotification(false);
     }
 }
@@ -16594,73 +16862,389 @@ async function fetchAllRgbCutouts(catalogName, count = 10, rowsPerPage = 5) {
         showNotification(false);
     }
 }
-function displayRgbCutoutImage(imageUrl, filename, dataFoundSummary, titleText = "RGB Cutout Panels") {
+function displayRgbCutoutImage(imageUrl, filename, dataFoundSummary, titleText = "RGB Cutout Panels", popupMeta = null) {
     closeSedContainer();
-    let popup = document.getElementById('rgb-cutout-popup');
+    const meta = popupMeta || {};
+    const previousShowFilters = !!(meta.preserveView && rgbCutoutPopupState && rgbCutoutPopupState.showFilters);
+    rgbCutoutPopupState = {
+        ra: meta.ra,
+        dec: meta.dec,
+        catalogName: meta.catalogName,
+        galaxyName: meta.galaxyName || "UnknownGalaxy",
+        selectedFilters: Object.assign({}, meta.selectedFilters || {}),
+        availableFilters: Array.isArray(meta.availableFilters) ? meta.availableFilters.slice() : [],
+        filterLabels: rgbCutoutDefaultFilterLabels(meta.selectedFilters || {}, meta.filterLabels || {}),
+        style: rgbCutoutNormalizeStyle(meta.style),
+        panelOrder: rgbCutoutNormalizePanelOrder(meta.panelOrder),
+        panelTitles: rgbCutoutNormalizePanelTitles(meta.panelTitles),
+        showFilters: meta.showFilters === true || previousShowFilters,
+        imageUrl,
+        filename
+    };
 
-    if (popup) { // If popup exists, update its image and make sure it's visible
+    let popup = document.getElementById('rgb-cutout-popup');
+    const reusePopup = !!(popup && meta.preserveView);
+
+    if (popup && !reusePopup) {
         popup.remove();
         popup = null;
     }
 
-    // Create new popup - using original CSS styles
-    popup = document.createElement('div');
-    popup.id = 'rgb-cutout-popup';
-    Object.assign(popup.style, {
-        position: 'fixed',
-        bottom: '-100vh', // Start off-screen for slide-in animation
-        left: '50%',
-        transform: 'translateX(-50%)',
-        width: '100%', 
-        maxWidth: '100%', 
-        height: 'auto', 
-        minHeight: '250px', // Adjusted min-height
-        maxHeight: '50vh', 
-        backgroundColor: ' rgba(0,0,0,0.8)', 
-        borderRadius: '10px 10px 0 0', 
-        padding: '15PX 0PX', // General padding
-        zIndex: '300002', 
-        boxSizing: 'border-box',
-        boxShadow: '0 -5px 20px rgba(0,0,0,0.7)', 
-        display: 'flex', 
-        flexDirection: 'column',
-        alignItems: 'center',
-        transition: 'bottom 0.4s ease-out' 
-    });
+    if (!popup) {
+        popup = document.createElement('div');
+        popup.id = 'rgb-cutout-popup';
+        Object.assign(popup.style, {
+            position: 'fixed',
+            bottom: '-100vh',
+            left: '50%',
+            transform: 'translateX(-50%)',
+            width: '100%',
+            maxWidth: '100%',
+            height: 'auto',
+            minHeight: '250px',
+            maxHeight: '58vh',
+            backgroundColor: 'rgba(18, 18, 20, 0.82)',
+            border: '1px solid rgba(255, 255, 255, 0.16)',
+            borderBottom: 'none',
+            borderRadius: '10px 10px 0 0',
+            padding: '15PX 0PX',
+            zIndex: '300002',
+            boxSizing: 'border-box',
+            boxShadow: '0 -18px 50px rgba(0,0,0,0.45)',
+            backdropFilter: 'saturate(180%) blur(18px)',
+            webkitBackdropFilter: 'saturate(180%) blur(18px)',
+            fontFamily: RGB_CUTOUT_UI_FONT,
+            color: RGB_CUTOUT_UI_TEXT,
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            transition: 'bottom 0.4s ease-out'
+        });
+        document.body.appendChild(popup);
+    } else {
+        popup.innerHTML = '';
+        popup.style.maxHeight = '58vh';
+        popup.style.bottom = '0px';
+        popup.style.fontFamily = RGB_CUTOUT_UI_FONT;
+        popup.style.color = RGB_CUTOUT_UI_TEXT;
+        popup.style.backgroundColor = 'rgba(18, 18, 20, 0.82)';
+        popup.style.border = '1px solid rgba(255, 255, 255, 0.16)';
+        popup.style.borderBottom = 'none';
+    }
 
-    // Header container for title and buttons
     const headerContainer = document.createElement('div');
     Object.assign(headerContainer.style, {
-        width: '100%',
+        width: RGB_CUTOUT_CONTENT_WIDTH,
+        maxWidth: '100%',
         display: 'flex',
-        justifyContent: 'space-between', // Puts title left, close button right
-        alignItems: 'center',
-        marginBottom: '10px', // Space below header
-        paddingLeft: '5px', // Align title a bit from edge
-        paddingRight: '5px' // Align close button a bit from edge
-    });
-    
-    const title = document.createElement('h3');
-    title.className = 'rgb-popup-title';
-    title.textContent = "";
-    Object.assign(title.style, {
-        margin: '0', // Remove default margins
-        color: '#eee',
-        fontFamily: 'Arial, sans-serif',
-        fontSize: '16px', // Slightly smaller title
-        fontWeight: 'bold',
-        textAlign: 'left' // Align title to the left within its space
+        justifyContent: 'space-between',
+        alignItems: 'flex-start',
+        gap: '10px',
+        marginBottom: '10px',
+        paddingLeft: '0',
+        paddingRight: '0',
+        boxSizing: 'border-box'
     });
 
-    // Button container for right-aligned buttons
+    const filterBar = document.createElement('div');
+    filterBar.dataset.rgbFilterBar = '1';
+    Object.assign(filterBar.style, {
+        display: rgbCutoutPopupState.showFilters ? 'grid' : 'none',
+        gridTemplateColumns: 'repeat(auto-fit, minmax(148px, 1fr))',
+        gap: '8px 14px',
+        flex: '1 1 auto',
+        minWidth: '0'
+    });
+
+    const filterOptions = rgbCutoutAvailableFilterOptions(
+        rgbCutoutPopupState.availableFilters,
+        rgbCutoutPopupState.selectedFilters
+    );
+    const controlsByKey = {};
+    RGB_CUTOUT_FILTER_CONTROLS.forEach((control) => {
+        controlsByKey[control.key] = control;
+    });
+
+    rgbCutoutPopupState.panelOrder.forEach((panelId) => {
+        const group = rgbCutoutPanelById(panelId);
+        if (!group) return;
+        const column = document.createElement('div');
+        column.dataset.rgbPanelId = group.id;
+        Object.assign(column.style, {
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '4px',
+            minWidth: '0',
+            padding: '6px 8px',
+            border: RGB_CUTOUT_UI_BORDER,
+            borderRadius: '8px',
+            background: RGB_CUTOUT_UI_PANEL
+        });
+        const groupHeader = document.createElement('div');
+        Object.assign(groupHeader.style, {
+            display: 'flex',
+            alignItems: 'center',
+            gap: '6px',
+            marginBottom: '2px'
+        });
+        const dragHandle = document.createElement('span');
+        dragHandle.className = 'rgb-drag-handle';
+        dragHandle.title = 'Drag to reorder';
+        dragHandle.setAttribute('role', 'button');
+        dragHandle.setAttribute('aria-label', 'Drag ' + group.groupName + ' column');
+        dragHandle.textContent = '⋮⋮';
+        Object.assign(dragHandle.style, {
+            background: 'transparent',
+            border: 'none',
+            color: RGB_CUTOUT_UI_MUTED,
+            cursor: 'grab',
+            padding: '0',
+            fontSize: '12px',
+            lineHeight: '1'
+        });
+        const groupLabel = document.createElement('div');
+        groupLabel.dataset.rgbColumnTitle = group.id;
+        groupLabel.textContent = rgbCutoutPopupState.panelTitles[group.id] || group.groupName;
+        Object.assign(groupLabel.style, {
+            color: RGB_CUTOUT_UI_TEXT,
+            fontSize: '12px',
+            fontWeight: '600',
+            letterSpacing: '0.02em',
+            fontFamily: RGB_CUTOUT_UI_FONT
+        });
+        groupHeader.appendChild(dragHandle);
+        groupHeader.appendChild(groupLabel);
+        column.appendChild(groupHeader);
+
+        group.keys.forEach((key) => {
+            const control = controlsByKey[key];
+            if (!control) return;
+            const wrap = document.createElement('div');
+            Object.assign(wrap.style, {
+                display: 'grid',
+                gridTemplateColumns: key === 'ha' ? '1fr' : '14px minmax(0, 1fr)',
+                alignItems: 'center',
+                gap: '4px 6px',
+                color: RGB_CUTOUT_UI_MUTED,
+                fontSize: '12px',
+                fontFamily: RGB_CUTOUT_UI_FONT
+            });
+            if (key !== 'ha') {
+                const caption = document.createElement('span');
+                caption.textContent = control.label.replace(/^(HST|NIRCam|MIRI)\s/, '');
+                wrap.appendChild(caption);
+            }
+            const select = document.createElement('select');
+            select.dataset.rgbFilterKey = control.key;
+            Object.assign(select.style, {
+                width: '100%',
+                background: RGB_CUTOUT_UI_BG,
+                color: RGB_CUTOUT_UI_TEXT,
+                border: RGB_CUTOUT_UI_BORDER,
+                borderRadius: '8px',
+                padding: '4px 6px',
+                fontSize: '12px',
+                fontFamily: RGB_CUTOUT_UI_FONT,
+                minWidth: '0'
+            });
+            const selectedValue = String(rgbCutoutPopupState.selectedFilters[control.key] || '');
+            filterOptions.forEach((optionInfo) => {
+                const option = document.createElement('option');
+                option.value = optionInfo.filter;
+                option.textContent = optionInfo.label;
+                select.appendChild(option);
+            });
+            if (selectedValue && !Array.from(select.options).some((option) => option.value === selectedValue)) {
+                const option = document.createElement('option');
+                option.value = selectedValue;
+                option.textContent = rgbCutoutFilterLabel(selectedValue);
+                select.appendChild(option);
+            }
+            if (selectedValue) select.value = selectedValue;
+            select.addEventListener('change', () => {
+                if (rgbCutoutRegenInFlight || !rgbCutoutPopupState) return;
+                rgbCutoutPopupState.selectedFilters[control.key] = select.value;
+                regenerateRgbCutoutPopup();
+            });
+            wrap.appendChild(select);
+            column.appendChild(wrap);
+        });
+        filterBar.appendChild(column);
+    });
+
+    const styleBar = document.createElement('div');
+    Object.assign(styleBar.style, {
+        display: 'flex',
+        flexWrap: 'wrap',
+        alignItems: 'center',
+        gap: '8px 14px',
+        padding: '6px 8px',
+        border: RGB_CUTOUT_UI_BORDER,
+        borderRadius: '8px',
+        background: RGB_CUTOUT_UI_PANEL,
+        fontFamily: RGB_CUTOUT_UI_FONT
+    });
+    const makeStyleField = (labelText, input) => {
+        const field = document.createElement('label');
+        Object.assign(field.style, {
+            display: 'flex',
+            alignItems: 'center',
+            gap: '6px',
+            color: RGB_CUTOUT_UI_MUTED,
+            fontSize: '12px',
+            fontFamily: RGB_CUTOUT_UI_FONT,
+            fontWeight: '600'
+        });
+        const caption = document.createElement('span');
+        caption.textContent = labelText;
+        field.appendChild(caption);
+        field.appendChild(input);
+        return field;
+    };
+    const styleInputCss = {
+        background: RGB_CUTOUT_UI_BG,
+        color: RGB_CUTOUT_UI_TEXT,
+        border: RGB_CUTOUT_UI_BORDER,
+        borderRadius: '8px',
+        padding: '4px 6px',
+        fontSize: '12px',
+        fontFamily: RGB_CUTOUT_UI_FONT
+    };
+    const markerSizeInput = document.createElement('input');
+    markerSizeInput.type = 'number';
+    markerSizeInput.min = '0.05';
+    markerSizeInput.max = '30';
+    markerSizeInput.step = '0.01';
+    markerSizeInput.dataset.rgbCutoutControl = 'marker_size';
+    markerSizeInput.value = String(rgbCutoutPopupState.style.marker_size);
+    Object.assign(markerSizeInput.style, styleInputCss, { width: '68px' });
+    const cutoutSizeInput = document.createElement('input');
+    cutoutSizeInput.type = 'number';
+    cutoutSizeInput.min = '0.5';
+    cutoutSizeInput.max = '120';
+    cutoutSizeInput.step = '0.1';
+    cutoutSizeInput.dataset.rgbCutoutControl = 'cutout_size';
+    cutoutSizeInput.value = String(rgbCutoutPopupState.style.cutout_size);
+    Object.assign(cutoutSizeInput.style, styleInputCss, { width: '68px' });
+    const borderColorInput = document.createElement('input');
+    borderColorInput.type = 'color';
+    borderColorInput.dataset.rgbCutoutControl = 'marker_edge_color';
+    const normalizedColor = String(rgbCutoutPopupState.style.marker_edge_color || '#ff0000');
+    borderColorInput.value = /^#[0-9a-fA-F]{6}$/.test(normalizedColor) ? normalizedColor : '#ff0000';
+    Object.assign(borderColorInput.style, {
+        width: '34px',
+        height: '24px',
+        padding: '0',
+        border: RGB_CUTOUT_UI_BORDER,
+        borderRadius: '8px',
+        background: RGB_CUTOUT_UI_BG
+    });
+    const titleFontSizeInput = document.createElement('input');
+    titleFontSizeInput.type = 'number';
+    titleFontSizeInput.min = '6';
+    titleFontSizeInput.max = '36';
+    titleFontSizeInput.step = '1';
+    titleFontSizeInput.dataset.rgbCutoutControl = 'title_font_size';
+    titleFontSizeInput.value = String(rgbCutoutPopupState.style.title_font_size);
+    Object.assign(titleFontSizeInput.style, styleInputCss, { width: '58px' });
+    const applyStyleFromInputs = () => {
+        if (!rgbCutoutPopupState) return;
+        const nextStyle = rgbCutoutNormalizeStyle({
+            marker_size: markerSizeInput.value,
+            cutout_size: cutoutSizeInput.value,
+            marker_edge_color: borderColorInput.value,
+            title_font_size: titleFontSizeInput.value
+        });
+        const current = rgbCutoutPopupState.style || {};
+        if (
+            Number(current.marker_size) === Number(nextStyle.marker_size) &&
+            Number(current.cutout_size) === Number(nextStyle.cutout_size) &&
+            String(current.marker_edge_color) === String(nextStyle.marker_edge_color)
+        ) {
+            return;
+        }
+        rgbCutoutPopupState.style = nextStyle;
+        scheduleRgbCutoutRegen();
+    };
+    const applyTitleFontSize = (commit) => {
+        if (!rgbCutoutPopupState) return;
+        const raw = String(titleFontSizeInput.value || '').trim();
+        const parsed = Number(raw);
+        const currentSize = Number(rgbCutoutPopupState.style && rgbCutoutPopupState.style.title_font_size) || 11;
+        if (!commit && (raw === '' || !Number.isFinite(parsed))) {
+            return;
+        }
+        const requestedSize = Number.isFinite(parsed) && parsed > 0 ? parsed : currentSize;
+        if (!commit && (requestedSize < 6 || requestedSize > 36)) {
+            return;
+        }
+        const nextStyle = rgbCutoutNormalizeStyle({
+            ...rgbCutoutPopupState.style,
+            title_font_size: requestedSize
+        });
+        rgbCutoutPopupState.style = nextStyle;
+        if (commit) titleFontSizeInput.value = String(nextStyle.title_font_size);
+        popup.querySelectorAll('input[data-rgb-panel-title]').forEach((input) => {
+            input.style.fontSize = nextStyle.title_font_size + 'px';
+        });
+    };
+    markerSizeInput.addEventListener('change', applyStyleFromInputs);
+    cutoutSizeInput.addEventListener('change', applyStyleFromInputs);
+    borderColorInput.addEventListener('change', applyStyleFromInputs);
+    titleFontSizeInput.addEventListener('change', () => applyTitleFontSize(true));
+    titleFontSizeInput.addEventListener('blur', () => applyTitleFontSize(true));
+    titleFontSizeInput.addEventListener('input', () => applyTitleFontSize(false));
+    styleBar.appendChild(makeStyleField('Region ″', markerSizeInput));
+    styleBar.appendChild(makeStyleField('Cutout ″', cutoutSizeInput));
+    styleBar.appendChild(makeStyleField('Border', borderColorInput));
+    styleBar.appendChild(makeStyleField('Font size', titleFontSizeInput));
+    const filtersToggle = document.createElement('button');
+    filtersToggle.type = 'button';
+    filtersToggle.dataset.rgbFiltersToggle = '1';
+    filtersToggle.textContent = rgbCutoutPopupState.showFilters ? 'Hide filters' : 'Change filters';
+    filtersToggle.title = rgbCutoutPopupState.showFilters ? 'Hide filter choices' : 'Change filter choices';
+    Object.assign(filtersToggle.style, {
+        background: rgbCutoutPopupState.showFilters ? 'rgba(56, 189, 248, 0.32)' : RGB_CUTOUT_UI_BG,
+        color: RGB_CUTOUT_UI_TEXT,
+        border: rgbCutoutPopupState.showFilters ? '1px solid rgba(56, 189, 248, 0.55)' : RGB_CUTOUT_UI_BORDER,
+        borderRadius: '8px',
+        padding: '4px 10px',
+        fontSize: '12px',
+        fontFamily: RGB_CUTOUT_UI_FONT,
+        fontWeight: '600',
+        cursor: 'pointer'
+    });
+    filtersToggle.addEventListener('click', () => {
+        if (!rgbCutoutPopupState) return;
+        rgbCutoutPopupState.showFilters = !rgbCutoutPopupState.showFilters;
+        filterBar.style.display = rgbCutoutPopupState.showFilters ? 'grid' : 'none';
+        filtersToggle.textContent = rgbCutoutPopupState.showFilters ? 'Hide filters' : 'Change filters';
+        filtersToggle.title = rgbCutoutPopupState.showFilters ? 'Hide filter choices' : 'Change filter choices';
+        filtersToggle.style.background = rgbCutoutPopupState.showFilters ? 'rgba(56, 189, 248, 0.32)' : RGB_CUTOUT_UI_BG;
+        filtersToggle.style.border = rgbCutoutPopupState.showFilters ? '1px solid rgba(56, 189, 248, 0.55)' : RGB_CUTOUT_UI_BORDER;
+        if (rgbCutoutPopupState.showFilters) bindRgbCutoutDragAndDrop(filterBar);
+    });
+    styleBar.appendChild(filtersToggle);
+
+    const leftHeader = document.createElement('div');
+    Object.assign(leftHeader.style, {
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '8px',
+        flex: '1 1 auto',
+        minWidth: '0'
+    });
+    leftHeader.appendChild(filterBar);
+    leftHeader.appendChild(styleBar);
+
     const buttonContainer = document.createElement('div');
     Object.assign(buttonContainer.style, {
         display: 'flex',
         alignItems: 'center',
-        gap: '10px' // Space between buttons
+        gap: '10px',
+        flex: '0 0 auto'
     });
 
-    // Create Save Button
     const saveButton = document.createElement('button');
     saveButton.title = 'Save Panel Image';
     Object.assign(saveButton.style, {
@@ -16672,24 +17256,52 @@ function displayRgbCutoutImage(imageUrl, filename, dataFoundSummary, titleText =
         alignItems: 'center',
         justifyContent: 'center'
     });
-    // SVG icon for save (corrected)
     saveButton.innerHTML = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#cccccc" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"></path><polyline points="17,21 17,13 7,13 7,21"></polyline><polyline points="7,3 7,8 15,8"></polyline></svg>`;
     saveButton.onmouseover = () => { saveButton.querySelector('svg').style.stroke = '#ffffff'; };
     saveButton.onmouseout = () => { saveButton.querySelector('svg').style.stroke = '#cccccc'; };
-
-    // Onclick handler for downloading the image
-    saveButton.onclick = () => {
-        if (!imageUrl) {
-            showNotification('Image URL is not available.', 'error');
+    saveButton.onclick = async () => {
+        if (!rgbCutoutPopupState || rgbCutoutRegenInFlight) {
+            showNotification('Image is still updating. Try save again in a moment.', 'error');
             return;
         }
-        const link = document.createElement('a');
-        link.href = imageUrl;
-        link.download = filename || 'rgb_cutout_panel.png'; // Use provided filename or a default
-        document.body.appendChild(link);
-        link.click();
-        document.body.removeChild(link);
-        showNotification('Image download started.', 'success');
+        saveButton.disabled = true;
+        setRgbCutoutDropdownsDisabled(true);
+        rgbCutoutRegenInFlight = true;
+        showNotification(true, 'Saving RGB panels...');
+        try {
+            const endpointUrl = rgbCutoutBuildEndpointUrl(
+                rgbCutoutPopupState.ra,
+                rgbCutoutPopupState.dec,
+                rgbCutoutPopupState.catalogName,
+                rgbCutoutPopupState.galaxyName,
+                rgbCutoutPopupState.selectedFilters,
+                rgbCutoutPopupOverrides(),
+                false
+            );
+            const response = await apiFetch(endpointUrl);
+            const data = await response.json();
+            if (!response.ok) {
+                throw new Error(data.error || `Failed to save RGB cutouts (HTTP ${response.status})`);
+            }
+            if (!data.url) {
+                throw new Error('Received success, but no image URL in response for RGB cutouts.');
+            }
+            const link = document.createElement('a');
+            link.href = data.url;
+            link.download = data.filename || rgbCutoutPopupState.filename || 'rgb_cutout_panel.png';
+            document.body.appendChild(link);
+            link.click();
+            document.body.removeChild(link);
+            showNotification('Image download started.', 'success');
+        } catch (error) {
+            console.error('Error saving RGB cutouts:', error);
+            showNotification(`Error: ${error.message}`, 4000, 'error');
+        } finally {
+            rgbCutoutRegenInFlight = false;
+            saveButton.disabled = false;
+            setRgbCutoutDropdownsDisabled(false);
+            showNotification(false);
+        }
     };
 
     const closeButton = document.createElement('button');
@@ -16697,57 +17309,183 @@ function displayRgbCutoutImage(imageUrl, filename, dataFoundSummary, titleText =
     Object.assign(closeButton.style, {
         backgroundColor: 'transparent',
         border: 'none',
-        color: '#aaa',
-        fontSize: '28px', // Larger close button
+        color: RGB_CUTOUT_UI_MUTED,
+        fontSize: '28px',
         cursor: 'pointer',
-        padding: '0 5px', // Padding around X
+        padding: '0 5px',
         lineHeight: '1',
-        fontWeight: 'bold'
+        fontWeight: 'bold',
+        fontFamily: RGB_CUTOUT_UI_FONT
     });
-    closeButton.onmouseover = () => { closeButton.style.color = '#fff'; };
-    closeButton.onmouseout = () => { closeButton.style.color = '#aaa'; };
+    closeButton.onmouseover = () => { closeButton.style.color = RGB_CUTOUT_UI_TEXT; };
+    closeButton.onmouseout = () => { closeButton.style.color = RGB_CUTOUT_UI_MUTED; };
     closeButton.onclick = () => {
-        popup.style.bottom = '-100vh'; 
+        popup.style.bottom = '-100vh';
         setTimeout(() => {
             const currentPopup = document.getElementById('rgb-cutout-popup');
             if (currentPopup === popup && currentPopup.parentNode) {
                 currentPopup.parentNode.removeChild(currentPopup);
             }
-        }, 400); 
+            rgbCutoutPopupState = null;
+        }, 400);
     };
 
-    headerContainer.appendChild(title);
-    buttonContainer.appendChild(saveButton); // Add save button to container
-    buttonContainer.appendChild(closeButton); // Add close button to container
-    headerContainer.appendChild(buttonContainer); // Add button container to header
-    
+    headerContainer.appendChild(leftHeader);
+    buttonContainer.appendChild(saveButton);
+    buttonContainer.appendChild(closeButton);
+    headerContainer.appendChild(buttonContainer);
     popup.appendChild(headerContainer);
 
-    // Image container using original styles
     const imageContainer = document.createElement('div');
     Object.assign(imageContainer.style, {
-        margin: '0px 200px 0 200px', // Padding around X
+        margin: '0',
+        padding: '0',
         textAlign: 'center',
-    });
-
-    const img = document.createElement('img');
-    img.src = imageUrl + '?' + new Date().getTime(); 
-    img.alt = filename;
-    Object.assign(img.style, {
+        width: RGB_CUTOUT_CONTENT_WIDTH,
         maxWidth: '100%',
-        maxHeight: '100%', 
-        display: 'block', 
-        margin: '0 auto' 
+        overflow: 'hidden',
+        display: 'flex',
+        justifyContent: 'center',
+        alignItems: 'flex-start',
+        boxSizing: 'border-box'
     });
-    imageContainer.appendChild(img);
-    popup.appendChild(imageContainer);
-    
-    document.body.appendChild(popup);
 
-    // Trigger slide-in animation
-    setTimeout(() => {
-        popup.style.bottom = '0px'; 
-    }, 50); 
+    const mosaic = document.createElement('div');
+    mosaic.dataset.rgbMosaic = '1';
+    Object.assign(mosaic.style, {
+        display: 'flex',
+        width: '100%',
+        maxWidth: '100%',
+        margin: '0 auto',
+        background: '#000',
+        lineHeight: '0'
+    });
+    imageContainer.appendChild(mosaic);
+    popup.appendChild(imageContainer);
+
+    const sourceImage = new Image();
+    sourceImage.onload = () => {
+        if (!rgbCutoutPopupState) return;
+        let slices = {};
+        try {
+            slices = sliceRgbCutoutMosaic(sourceImage, rgbCutoutPopupState.panelOrder);
+        } catch (error) {
+            console.error('RGB mosaic slice failed:', error);
+        }
+        mosaic.innerHTML = '';
+        rgbCutoutPopupState.panelOrder.forEach((panelId) => {
+            const panel = rgbCutoutPanelById(panelId);
+            if (!panel) return;
+            const panelWrap = document.createElement('div');
+            panelWrap.dataset.rgbPanelId = panel.id;
+            Object.assign(panelWrap.style, {
+                position: 'relative',
+                flex: '1 1 0',
+                minWidth: '0',
+                background: '#000'
+            });
+            const panelHandle = document.createElement('span');
+            panelHandle.className = 'rgb-drag-handle';
+            panelHandle.title = 'Drag to reorder';
+            panelHandle.setAttribute('role', 'button');
+            panelHandle.setAttribute('aria-label', 'Drag ' + panel.defaultTitle + ' panel');
+            panelHandle.textContent = '⋮⋮';
+            Object.assign(panelHandle.style, {
+                position: 'absolute',
+                top: '6px',
+                left: '6px',
+                zIndex: '2',
+                background: 'rgba(0,0,0,0.55)',
+                border: 'none',
+                color: '#fff',
+                cursor: 'grab',
+                padding: '2px 4px',
+                fontSize: '11px',
+                lineHeight: '1',
+                borderRadius: '4px'
+            });
+            const titleInput = document.createElement('input');
+            titleInput.type = 'text';
+            titleInput.dataset.rgbPanelTitle = panel.id;
+            titleInput.maxLength = 40;
+            titleInput.value = rgbCutoutPopupState.panelTitles[panel.id] || panel.defaultTitle;
+            titleInput.title = 'Panel title';
+            Object.assign(titleInput.style, {
+                position: 'absolute',
+                top: '6px',
+                right: '6px',
+                zIndex: '2',
+                width: '42%',
+                maxWidth: '140px',
+                background: 'rgba(0,0,0,0.6)',
+                color: '#fff',
+                border: '1px solid rgba(255,255,255,0.18)',
+                borderRadius: '4px',
+                padding: '2px 6px',
+                fontSize: (rgbCutoutPopupState.style.title_font_size || 11) + 'px',
+                fontWeight: '700',
+                fontFamily: RGB_CUTOUT_UI_FONT,
+                textAlign: 'right',
+                lineHeight: '1.2'
+            });
+            const applyTitle = () => {
+                if (!rgbCutoutPopupState) return;
+                const nextTitle = String(titleInput.value || '').replace(/\s+/g, ' ').trim() || panel.defaultTitle;
+                rgbCutoutPopupState.panelTitles[panel.id] = nextTitle.slice(0, 40);
+                titleInput.value = rgbCutoutPopupState.panelTitles[panel.id];
+                const columnTitle = popup.querySelector(`[data-rgb-column-title="${panel.id}"]`);
+                if (columnTitle) columnTitle.textContent = rgbCutoutPopupState.panelTitles[panel.id];
+            };
+            titleInput.addEventListener('change', applyTitle);
+            titleInput.addEventListener('keydown', (event) => {
+                if (event.key === 'Enter') {
+                    event.preventDefault();
+                    titleInput.blur();
+                }
+            });
+            titleInput.addEventListener('input', () => {
+                if (!rgbCutoutPopupState) return;
+                const liveTitle = String(titleInput.value || '').replace(/\s+/g, ' ').trim();
+                if (!liveTitle) return;
+                rgbCutoutPopupState.panelTitles[panel.id] = liveTitle.slice(0, 40);
+                const columnTitle = popup.querySelector(`[data-rgb-column-title="${panel.id}"]`);
+                if (columnTitle) columnTitle.textContent = rgbCutoutPopupState.panelTitles[panel.id];
+            });
+            const panelImg = document.createElement('img');
+            panelImg.src = slices[panel.id] || sourceImage.src;
+            panelImg.alt = panel.defaultTitle;
+            Object.assign(panelImg.style, {
+                width: '100%',
+                height: 'auto',
+                display: 'block'
+            });
+            panelWrap.appendChild(panelHandle);
+            panelWrap.appendChild(titleInput);
+            panelWrap.appendChild(panelImg);
+            mosaic.appendChild(panelWrap);
+        });
+        bindRgbCutoutDragAndDrop(filterBar);
+        bindRgbCutoutDragAndDrop(mosaic);
+    };
+    sourceImage.onerror = () => {
+        mosaic.innerHTML = '';
+        const fallback = document.createElement('img');
+        fallback.src = imageUrl + '?' + new Date().getTime();
+        fallback.alt = filename;
+        Object.assign(fallback.style, {
+            maxWidth: '100%',
+            display: 'block',
+            margin: '0 auto'
+        });
+        mosaic.appendChild(fallback);
+    };
+    sourceImage.src = imageUrl + '?' + new Date().getTime();
+
+    if (!reusePopup) {
+        setTimeout(() => {
+            popup.style.bottom = '0px';
+        }, 50);
+    }
 }
 
 // Method 1: Create a separate function to close the popup

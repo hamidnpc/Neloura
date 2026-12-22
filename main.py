@@ -15775,6 +15775,14 @@ def plot_data_na(ax, title=""):
         spine.set_edgecolor('#444444')
 
 
+def _array_has_finite_pixels(data):
+    """Return True when a cutout still has at least one finite pixel."""
+    if data is None:
+        return False
+    arr = np.asarray(data)
+    return arr.size > 0 and bool(np.isfinite(arr).any())
+
+
 
 
 # Add this import at the top of your main.py file with other imports
@@ -16051,8 +16059,393 @@ def _find_and_extract_cutout_via_glob(
 
     print(f"Cutout [{display_filter_name}]: No overlapping FITS found after trying {max_try} candidate files")
     return None, None
+
+
+RGB_CUTOUT_OVERRIDE_CHANNELS = (
+    ("hst_r", "HST", "RED"),
+    ("hst_g", "HST", "GREEN"),
+    ("hst_b", "HST", "BLUE"),
+    ("nircam_r", "NIRCAM", "RED"),
+    ("nircam_g", "NIRCAM", "GREEN"),
+    ("nircam_b", "NIRCAM", "BLUE"),
+    ("miri_r", "MIRI", "RED"),
+    ("miri_g", "MIRI", "GREEN"),
+    ("miri_b", "MIRI", "BLUE"),
+    ("ha", "HA", None),
+)
+
+
+def _rgb_filters_entry_parts(entry, fallback_name: str) -> tuple[list[str], str]:
+    if isinstance(entry, (list, tuple)) and entry:
+        raw_ids = entry[0]
+        display_name = str(entry[1]) if len(entry) > 1 and entry[1] is not None else fallback_name
+    else:
+        raw_ids = entry
+        display_name = fallback_name
+    if isinstance(raw_ids, (list, tuple)):
+        identifiers = [str(item) for item in raw_ids if str(item).strip()]
+    elif raw_ids:
+        identifiers = [str(raw_ids)]
+    else:
+        identifiers = []
+    return identifiers, display_name
+
+
+def _canonicalize_rgb_cutout_filter(value: str | None) -> str | None:
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    if "/" in raw:
+        for part in raw.split("/"):
+            canonical = _canonicalize_rgb_cutout_filter(part)
+            if canonical:
+                return canonical
+    prepared = _open_rgb_prepare_filter_text(raw)
+    lookup = _open_rgb_filter_lookup()
+    key = _open_rgb_normalize_token(prepared)
+    if key in lookup:
+        return lookup[key]
+    canonical = _canonical_for_filter_token(raw)
+    if canonical:
+        return canonical
+    if raw.lower() in ("h-alpha", "halpha", "ha"):
+        return "HA"
+    return raw.upper()
+
+
+def _rgb_cutout_default_selected_filters() -> dict[str, str]:
+    selected: dict[str, str] = {}
+    fallbacks = {
+        "hst_r": "F814W",
+        "hst_g": "F555W",
+        "hst_b": "F438W",
+        "nircam_r": "F360M",
+        "nircam_g": "F335M",
+        "nircam_b": "F300M",
+        "miri_r": "F2100W",
+        "miri_g": "F1000W",
+        "miri_b": "F770W",
+        "ha": "HA",
+    }
+    for key, instrument, band in RGB_CUTOUT_OVERRIDE_CHANNELS:
+        if instrument == "HA":
+            _ids, display_name = _rgb_filters_entry_parts(RGB_FILTERS.get("HA"), "H-alpha")
+        else:
+            instrument_filters = RGB_FILTERS.get(instrument, {}) if isinstance(RGB_FILTERS, dict) else {}
+            _ids, display_name = _rgb_filters_entry_parts(
+                instrument_filters.get(band) if isinstance(instrument_filters, dict) else None,
+                fallbacks[key],
+            )
+        selected[key] = _canonicalize_rgb_cutout_filter(display_name) or fallbacks[key]
+    return selected
+
+
+def _rgb_cutout_default_identifiers(canonical: str) -> list[str]:
+    wanted = _canonicalize_rgb_cutout_filter(canonical)
+    identifiers: list[str] = []
+    if not wanted:
+        return identifiers
+    for _key, instrument, band in RGB_CUTOUT_OVERRIDE_CHANNELS:
+        if instrument == "HA":
+            ids, display_name = _rgb_filters_entry_parts(RGB_FILTERS.get("HA"), "H-alpha")
+        else:
+            instrument_filters = RGB_FILTERS.get(instrument, {}) if isinstance(RGB_FILTERS, dict) else {}
+            ids, display_name = _rgb_filters_entry_parts(
+                instrument_filters.get(band) if isinstance(instrument_filters, dict) else None,
+                wanted,
+            )
+        if _canonicalize_rgb_cutout_filter(display_name) == wanted:
+            identifiers.extend(ids)
+    return list(dict.fromkeys(identifiers))
+
+
+def _rgb_cutout_identifiers_for_canonical(canonical: str) -> list[str]:
+    wanted = _canonicalize_rgb_cutout_filter(canonical) or str(canonical or "").strip()
+    identifiers: list[str] = []
+    for key in _open_rgb_filter_file_keys(wanted):
+        identifiers.append(key)
+    identifiers.extend(_rgb_cutout_default_identifiers(wanted))
+    if wanted == "HA":
+        ha_ids, _display = _rgb_filters_entry_parts(RGB_FILTERS.get("HA"), "H-alpha")
+        identifiers.extend(ha_ids)
+        identifiers.extend(["halpha", "ha-img", "ha_img", "f657n", "f658n", "f656n"])
+    if wanted:
+        identifiers.append(str(wanted).lower())
+    return list(dict.fromkeys(item for item in identifiers if item))
+
+
+def _rgb_cutout_available_filters(galaxy_name: str) -> list[dict[str, object]]:
+    galaxy = str(galaxy_name or "").strip()
+    if not galaxy or galaxy.lower() in ("unknown", "unknowngalaxy"):
+        return []
+    galaxy_keys = _open_rgb_galaxy_variants(galaxy)
+    found: dict[str, dict[str, object]] = {}
+    for rec in _open_rgb_file_index():
+        rec_rel = str(rec.get("rel") or "")
+        rel_lower = str(rec.get("rel_lower") or "")
+        if any(token in rel_lower for token in _GALAXY_FILTER_SKIP_TOKENS):
+            continue
+        if "/uploads/" in f"/{rel_lower}":
+            continue
+        rel_norm = str(rec.get("rel_norm") or "")
+        if galaxy_keys and not _rel_matches_galaxy(rec_rel, rel_norm, galaxy, galaxy_keys):
+            continue
+        filters = _filters_in_filename(Path(rec_rel).name)
+        if len(filters) != 1:
+            continue
+        filter_name = str(filters[0])
+        if filter_name in found:
+            continue
+        found[filter_name] = {
+            "filter": filter_name,
+            "label": "H-alpha" if filter_name == "HA" else filter_name,
+            "wavelength": _filter_sort_wavelength(filter_name),
+        }
+    entries = list(found.values())
+    entries.sort(key=lambda entry: (float(entry["wavelength"]), str(entry["label"]).lower()))
+    return entries
+
+
+def _rgb_cutout_default_label(canonical: str) -> str:
+    value = str(canonical or "").strip()
+    if not value:
+        return ""
+    return "H-alpha" if value.upper() == "HA" else value
+
+
+def _rgb_cutout_override_float(value, default, minimum: float, maximum: float) -> float:
+    fallback = float(default)
+    if value is None or value == "":
+        return fallback
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return fallback
+    if not np.isfinite(number):
+        return fallback
+    return float(min(max(number, minimum), maximum))
+
+
+def _rgb_cutout_override_color(value, default: str) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return str(default)
+    try:
+        from matplotlib.colors import is_color_like
+        if is_color_like(raw):
+            return raw
+    except Exception:
+        pass
+    return str(default)
+
+
+def _rgb_cutout_override_label(value, default: str) -> str:
+    text = " ".join(str(value or "").split())
+    if not text:
+        return str(default or "")
+    return text[:40]
+
+
+RGB_CUTOUT_PANEL_IDS = ("hst", "nircam", "miri", "ha")
+RGB_CUTOUT_PANEL_DEFAULT_TITLES = {
+    "hst": RGB_HST_SHORT_TITLE,
+    "nircam": RGB_NIRCAM_SHORT_TITLE,
+    "miri": RGB_MIRI_SHORT_TITLE,
+    "ha": RGB_HA_SHORT_TITLE,
+}
+RGB_CUTOUT_PANEL_ALIASES = {
+    "hst": "hst",
+    "nircam": "nircam",
+    "miri": "miri",
+    "ha": "ha",
+    "halpha": "ha",
+    "h-alpha": "ha",
+    "h_alpha": "ha",
+}
+
+
+def _rgb_cutout_panel_order(value) -> list[str]:
+    default = list(RGB_CUTOUT_PANEL_IDS)
+    raw = str(value or "").strip()
+    if not raw:
+        return default
+    ordered = []
+    for part in raw.replace(";", ",").split(","):
+        key = RGB_CUTOUT_PANEL_ALIASES.get(str(part or "").strip().lower())
+        if key and key not in ordered:
+            ordered.append(key)
+    for key in default:
+        if key not in ordered:
+            ordered.append(key)
+    return ordered
+
+
+def _rgb_cutout_panel_titles(overrides: dict | None = None) -> dict[str, str]:
+    src = overrides if isinstance(overrides, dict) else {}
+    titles = {}
+    for panel_id, default_title in RGB_CUTOUT_PANEL_DEFAULT_TITLES.items():
+        titles[panel_id] = _rgb_cutout_override_label(src.get(panel_id), default_title)
+    return titles
+
+
+def _rgb_cutout_wcs_from_header(wcs_header, display_filter_name: str = ""):
+    if wcs_header is None:
+        return None
+    try:
+        header = wcs_header
+        if any(tag.upper() in str(display_filter_name or "").upper() for tag in RGB_WCS_PREP_FILTERS):
+            header = _prepare_jwst_header_for_wcs(header)
+        wcs = WCS(header)
+        if RGB_SKIP_NON_CELESTIAL_WCS and not wcs.has_celestial:
+            return None
+        return wcs
+    except Exception as exc:
+        print(f"RGB cutout WCS error for {display_filter_name}: {exc}")
+        return None
+
+
+def _rgb_wcs_pixel_scale_arcsec(wcs) -> float | None:
+    if wcs is None:
+        return None
+    try:
+        scales = proj_plane_pixel_scales(wcs)
+        values = [abs(float(scale)) * 3600.0 for scale in scales if np.isfinite(scale)]
+        if not values:
+            return None
+        return float(sum(values) / len(values))
+    except Exception:
+        return None
+
+
+def _rgb_wcs_scales_close(wcs_a, wcs_b, rel_tol: float = 0.01) -> bool:
+    scale_a = _rgb_wcs_pixel_scale_arcsec(wcs_a)
+    scale_b = _rgb_wcs_pixel_scale_arcsec(wcs_b)
+    if scale_a is None or scale_b is None:
+        return False
+    denom = max(scale_a, scale_b, 1e-9)
+    return abs(scale_a - scale_b) / denom <= rel_tol
+
+
+def _rgb_wcs_needs_align(src_wcs, ref_wcs, shape) -> bool:
+    if src_wcs is None or ref_wcs is None or shape is None:
+        return True
+    try:
+        height, width = int(shape[0]), int(shape[1])
+        samples = (
+            (0.0, 0.0),
+            (max(width - 1, 0) / 2.0, max(height - 1, 0) / 2.0),
+            (max(width - 1, 0), max(height - 1, 0)),
+        )
+        for x, y in samples:
+            world = src_wcs.pixel_to_world_values(x, y)
+            ref_xy = ref_wcs.world_to_pixel_values(world[0], world[1])
+            if abs(float(ref_xy[0]) - x) > 0.5 or abs(float(ref_xy[1]) - y) > 0.5:
+                return True
+        return False
+    except Exception:
+        return True
+
+
+def _regrid_rgb_channel_cutouts(channel_cutouts: dict) -> tuple[dict | None, object | None]:
+    """Align R/G/B cutouts onto the coarsest pixel grid."""
+    bands = ("r", "g", "b")
+    prepared = {}
+    for band in bands:
+        item = channel_cutouts.get(band) or {}
+        data = item.get("data")
+        if data is None:
+            return None, None
+        prepared[band] = {"data": np.asarray(data), "wcs": item.get("wcs")}
+
+    scored = []
+    for band in bands:
+        scale = _rgb_wcs_pixel_scale_arcsec(prepared[band]["wcs"])
+        scored.append((scale if scale is not None else -1.0, band))
+    known = [item for item in scored if item[0] > 0]
+    ref_band = max(known, key=lambda item: item[0])[1] if known else "r"
+    ref = prepared[ref_band]
+    ref_data = ref["data"]
+    ref_wcs = ref["wcs"]
+    aligned = {ref_band: ref_data}
+
+    for band in bands:
+        if band == ref_band:
+            continue
+        src = prepared[band]
+        src_data = src["data"]
+        src_wcs = src["wcs"]
+        same_shape = src_data.shape == ref_data.shape
+        if (
+            same_shape
+            and src_wcs is not None
+            and ref_wcs is not None
+            and _rgb_wcs_scales_close(src_wcs, ref_wcs)
+            and not _rgb_wcs_needs_align(src_wcs, ref_wcs, src_data.shape)
+        ):
+            aligned[band] = src_data
+            continue
+        if src_wcs is None or ref_wcs is None:
+            if same_shape:
+                aligned[band] = src_data
+                continue
+            print(f"RGB regrid: missing WCS for {band}-band; cannot align shapes {src_data.shape} -> {ref_data.shape}")
+            return None, None
+        try:
+            reprojected, _footprint = reproject_interp(
+                (src_data.astype(np.float32), src_wcs),
+                ref_wcs,
+                shape_out=ref_data.shape,
+                order=1,
+            )
+            aligned[band] = np.array(reprojected, copy=True)
+            print(
+                f"RGB regrid: {band}-band {src_data.shape} -> {ref_data.shape} "
+                f"using {ref_band}-band as coarsest grid"
+            )
+        except Exception as exc:
+            print(f"RGB regrid failed for {band}-band: {exc}")
+            return None, None
+    return aligned, ref_wcs
+
+
 @app.get("/generate-rgb-cutouts/")
-async def generate_rgb_cutouts(request: Request, ra: float, dec: float, catalog_name: str, galaxy_name: str = Query("UnknownGalaxy")):
+async def generate_rgb_cutouts(
+    request: Request,
+    ra: float,
+    dec: float,
+    catalog_name: str,
+    galaxy_name: str = Query("UnknownGalaxy"),
+    hst_r: str | None = Query(None),
+    hst_g: str | None = Query(None),
+    hst_b: str | None = Query(None),
+    nircam_r: str | None = Query(None),
+    nircam_g: str | None = Query(None),
+    nircam_b: str | None = Query(None),
+    miri_r: str | None = Query(None),
+    miri_g: str | None = Query(None),
+    miri_b: str | None = Query(None),
+    ha: str | None = Query(None),
+    hst_r_label: str | None = Query(None),
+    hst_g_label: str | None = Query(None),
+    hst_b_label: str | None = Query(None),
+    nircam_r_label: str | None = Query(None),
+    nircam_g_label: str | None = Query(None),
+    nircam_b_label: str | None = Query(None),
+    miri_r_label: str | None = Query(None),
+    miri_g_label: str | None = Query(None),
+    miri_b_label: str | None = Query(None),
+    ha_label: str | None = Query(None),
+    cutout_size: float | None = Query(None),
+    marker_size: float | None = Query(None),
+    marker_edge_color: str | None = Query(None),
+    panel_order: str | None = Query(None),
+    hst_title: str | None = Query(None),
+    nircam_title: str | None = Query(None),
+    miri_title: str | None = Query(None),
+    ha_title: str | None = Query(None),
+    hide_titles: bool = Query(False),
+    title_font_size: float | None = Query(None),
+):
     """
     Generates a 1x4 panel of RGB and H-alpha cutouts for a given RA/Dec.
     Uses recursive file search and restricts to files for the provided galaxy_name when available.
@@ -16063,6 +16456,10 @@ async def generate_rgb_cutouts(request: Request, ra: float, dec: float, catalog_
     BASE_FITS_PATH = FILES_DIRECTORY
     print('galaxy name provided: ',galaxy_name)
     target_galaxy_name = galaxy_name
+    cutout_size_arcsec = _rgb_cutout_override_float(cutout_size, CUTOUT_SIZE_ARCSEC, 0.5, 120.0)
+    marker_size_arcsec = _rgb_cutout_override_float(marker_size, RGB_MARKER_SIZE, 0.05, 30.0)
+    marker_edge_color_value = _rgb_cutout_override_color(marker_edge_color, RGB_MARKER_EDGE_COLOR)
+    title_font_size_value = _rgb_cutout_override_float(title_font_size, RGB_TITLE_FONT_SIZE, 6.0, 36.0)
 
     # RA can be represented as e.g. 184.7172 or -175.2828 (same direction modulo 360).
     # Normalize by adding 360 when RA is negative, then wrap to [0, 360).
@@ -16141,7 +16538,7 @@ async def generate_rgb_cutouts(request: Request, ra: float, dec: float, catalog_
                         closest_sep_deg = float(distances[closest_idx]) if closest_idx is not None else None
 
                     if closest_idx is not None and closest_sep_deg is not None:
-                        tol_deg = ((CUTOUT_SIZE_ARCSEC / RGB_COORDINATE_TOLERANCE_FACTOR) / 3600.0)
+                        tol_deg = ((cutout_size_arcsec / RGB_COORDINATE_TOLERANCE_FACTOR) / 3600.0)
                         if closest_sep_deg < tol_deg:
                             closest_obj = catalog_table[int(closest_idx)]
                             print(RGB_GALAXY_COLUMN_NAMES)
@@ -16255,7 +16652,55 @@ async def generate_rgb_cutouts(request: Request, ra: float, dec: float, catalog_
     print('building galaxy tokens',target_galaxy_name)
     galaxy_tokens = build_galaxy_tokens(target_galaxy_name)
 
+    override_values = {
+        "hst_r": hst_r,
+        "hst_g": hst_g,
+        "hst_b": hst_b,
+        "nircam_r": nircam_r,
+        "nircam_g": nircam_g,
+        "nircam_b": nircam_b,
+        "miri_r": miri_r,
+        "miri_g": miri_g,
+        "miri_b": miri_b,
+        "ha": ha,
+    }
+    selected_filters = _rgb_cutout_default_selected_filters()
+    override_used = {}
+    for key, raw_value in override_values.items():
+        canonical = _canonicalize_rgb_cutout_filter(raw_value)
+        override_used[key] = bool(canonical)
+        if canonical:
+            selected_filters[key] = canonical
+    label_overrides = {
+        "hst_r": hst_r_label,
+        "hst_g": hst_g_label,
+        "hst_b": hst_b_label,
+        "nircam_r": nircam_r_label,
+        "nircam_g": nircam_g_label,
+        "nircam_b": nircam_b_label,
+        "miri_r": miri_r_label,
+        "miri_g": miri_g_label,
+        "miri_b": miri_b_label,
+        "ha": ha_label,
+    }
+    filter_labels = {}
+    for key, canonical in selected_filters.items():
+        filter_labels[key] = _rgb_cutout_override_label(
+            label_overrides.get(key),
+            _rgb_cutout_default_label(canonical),
+        )
+    available_filters = _rgb_cutout_available_filters(target_galaxy_name)
+    panel_order_ids = _rgb_cutout_panel_order(panel_order)
+    panel_titles = _rgb_cutout_panel_titles({
+        "hst": hst_title,
+        "nircam": nircam_title,
+        "miri": miri_title,
+        "ha": ha_title,
+    })
+
     print(f"RGB Cutouts: Generating for RA={ra}, Dec={dec}. Target Galaxy: {target_galaxy_name}")
+    print(f"RGB Cutouts: selected filters {selected_filters}")
+    print(f"RGB Cutouts: panel order {panel_order_ids} titles {panel_titles}")
 
     fig, axes_list = plt.subplots(RGB_SUBPLOT_ROWS, RGB_SUBPLOT_COLS, figsize=(RGB_FIGURE_WIDTH, RGB_FIGURE_HEIGHT))
     # Normalize axes into a flat list of Axes for consistent indexing
@@ -16267,45 +16712,78 @@ async def generate_rgb_cutouts(request: Request, ra: float, dec: float, catalog_
     else:
         axes_list = [axes_list]
 
-    plot_panels_info = [
-        {
-            "ax_idx": RGB_HST_PANEL_INDEX,
-            "short_title": RGB_HST_SHORT_TITLE,
-            "full_title": RGB_PANEL_FULL_TITLE_TEMPLATE.format(short=RGB_HST_SHORT_TITLE, galaxy=target_galaxy_name),
-            "filters": {
-                "r": {"id": RGB_FILTERS["HST"]["RED"][0], "name": RGB_FILTERS["HST"]["RED"][1]},
-                "g": {"id": RGB_FILTERS["HST"]["GREEN"][0], "name": RGB_FILTERS["HST"]["GREEN"][1]},
-                "b": {"id": RGB_FILTERS["HST"]["BLUE"][0], "name": RGB_FILTERS["HST"]["BLUE"][1]}
-            }
-        },
-        {
-            "ax_idx": RGB_NIRCAM_PANEL_INDEX,
-            "short_title": RGB_NIRCAM_SHORT_TITLE,
-            "full_title": RGB_PANEL_FULL_TITLE_TEMPLATE.format(short=RGB_NIRCAM_SHORT_TITLE, galaxy=target_galaxy_name),
-            "filters": {
-                "r": {"id": RGB_FILTERS["NIRCAM"]["RED"][0], "name": RGB_FILTERS["NIRCAM"]["RED"][1]},
-                "g": {"id": RGB_FILTERS["NIRCAM"]["GREEN"][0], "name": RGB_FILTERS["NIRCAM"]["GREEN"][1]},
-                "b": {"id": RGB_FILTERS["NIRCAM"]["BLUE"][0], "name": RGB_FILTERS["NIRCAM"]["BLUE"][1]}
-            }
-        },
-        {
-            "ax_idx": RGB_MIRI_PANEL_INDEX,
-            "short_title": RGB_MIRI_SHORT_TITLE,
-            "full_title": RGB_PANEL_FULL_TITLE_TEMPLATE.format(short=RGB_MIRI_SHORT_TITLE, galaxy=target_galaxy_name),
-            "filters": {
-                "r": {"id": RGB_FILTERS["MIRI"]["RED"][0], "name": RGB_FILTERS["MIRI"]["RED"][1]},
-                "g": {"id": RGB_FILTERS["MIRI"]["GREEN"][0], "name": RGB_FILTERS["MIRI"]["GREEN"][1]},
-                "b": {"id": RGB_FILTERS["MIRI"]["BLUE"][0], "name": RGB_FILTERS["MIRI"]["BLUE"][1]}
-            }
-        },
-        {
-            "ax_idx": RGB_HA_PANEL_INDEX,
-            "short_title": RGB_HA_SHORT_TITLE,
-            "full_title": RGB_HA_PANEL_FULL_TITLE_TEMPLATE.format(short=RGB_HA_SHORT_TITLE, galaxy=target_galaxy_name),
-            "is_single_channel": True,
-            "filters": { "ha": {"id": RGB_FILTERS["HA"][0], "name": RGB_FILTERS["HA"][1]} }
+    def _channel_filter_spec(channel_key: str, default_entry, fallback_name: str) -> dict:
+        default_ids, default_name = _rgb_filters_entry_parts(default_entry, fallback_name)
+        canonical = selected_filters.get(channel_key) or _canonicalize_rgb_cutout_filter(default_name) or fallback_name
+        default_canonical = _canonicalize_rgb_cutout_filter(default_name) or fallback_name
+        default_choice = canonical == default_canonical or (
+            channel_key == "hst_b" and canonical in ("F438W", "F435W") and default_canonical in ("F438W", "F435W")
+        )
+        if override_used.get(channel_key) and not default_choice:
+            identifiers = _rgb_cutout_identifiers_for_canonical(canonical)
+            display_name = canonical
+        else:
+            identifiers = default_ids
+            display_name = default_name
+        return {
+            "id": identifiers,
+            "name": display_name,
+            "canonical": canonical,
+            "label": filter_labels.get(channel_key) or _rgb_cutout_default_label(canonical),
         }
-    ]
+
+    hst_filters = RGB_FILTERS.get("HST", {}) if isinstance(RGB_FILTERS, dict) else {}
+    nircam_filters = RGB_FILTERS.get("NIRCAM", {}) if isinstance(RGB_FILTERS, dict) else {}
+    miri_filters = RGB_FILTERS.get("MIRI", {}) if isinstance(RGB_FILTERS, dict) else {}
+
+    panels_by_id = {
+        "hst": {
+            "panel_id": "hst",
+            "instrument": "HST",
+            "short_title": panel_titles["hst"],
+            "full_title": RGB_PANEL_FULL_TITLE_TEMPLATE.format(short=panel_titles["hst"], galaxy=target_galaxy_name),
+            "filters": {
+                "r": _channel_filter_spec("hst_r", hst_filters.get("RED"), "F814W"),
+                "g": _channel_filter_spec("hst_g", hst_filters.get("GREEN"), "F555W"),
+                "b": _channel_filter_spec("hst_b", hst_filters.get("BLUE"), "F438W"),
+            }
+        },
+        "nircam": {
+            "panel_id": "nircam",
+            "instrument": "NIRCAM",
+            "short_title": panel_titles["nircam"],
+            "full_title": RGB_PANEL_FULL_TITLE_TEMPLATE.format(short=panel_titles["nircam"], galaxy=target_galaxy_name),
+            "filters": {
+                "r": _channel_filter_spec("nircam_r", nircam_filters.get("RED"), "F360M"),
+                "g": _channel_filter_spec("nircam_g", nircam_filters.get("GREEN"), "F335M"),
+                "b": _channel_filter_spec("nircam_b", nircam_filters.get("BLUE"), "F300M"),
+            }
+        },
+        "miri": {
+            "panel_id": "miri",
+            "instrument": "MIRI",
+            "short_title": panel_titles["miri"],
+            "full_title": RGB_PANEL_FULL_TITLE_TEMPLATE.format(short=panel_titles["miri"], galaxy=target_galaxy_name),
+            "filters": {
+                "r": _channel_filter_spec("miri_r", miri_filters.get("RED"), "F2100W"),
+                "g": _channel_filter_spec("miri_g", miri_filters.get("GREEN"), "F1000W"),
+                "b": _channel_filter_spec("miri_b", miri_filters.get("BLUE"), "F770W"),
+            }
+        },
+        "ha": {
+            "panel_id": "ha",
+            "instrument": None,
+            "short_title": panel_titles["ha"],
+            "full_title": RGB_HA_PANEL_FULL_TITLE_TEMPLATE.format(short=panel_titles["ha"], galaxy=target_galaxy_name),
+            "is_single_channel": True,
+            "filters": { "ha": _channel_filter_spec("ha", RGB_FILTERS.get("HA"), "H-alpha") }
+        },
+    }
+    plot_panels_info = []
+    for ax_idx, panel_id in enumerate(panel_order_ids):
+        panel = dict(panels_by_id[panel_id])
+        panel["ax_idx"] = ax_idx
+        plot_panels_info.append(panel)
 
     all_data_found_flags = {}
     panel_wcs_objects = [None] * len(axes_list)
@@ -16335,74 +16813,68 @@ async def generate_rgb_cutouts(request: Request, ra: float, dec: float, catalog_
         ax.set_facecolor(RGB_PANEL_BACKGROUND_COLOR)
         ax.tick_params(axis='both', which='both', bottom=False, top=False, left=False, right=False,
                        labelbottom=False, labelleft=False)
+        ax.set_xticks([])
+        ax.set_yticks([])
         for spine in ax.spines.values():
-            spine.set_edgecolor(RGB_PANEL_SPINE_COLOR)
+            spine.set_visible(False)
 
         channel_data = {}
         panel_all_found = True
         current_panel_wcs = None
         data_for_shape_check = None
 
-        instrument = None
-        if panel_info["short_title"] == RGB_HST_SHORT_TITLE:
-            instrument = "HST"
-        elif panel_info["short_title"] == RGB_NIRCAM_SHORT_TITLE:
-            instrument = "NIRCAM"
-        elif panel_info["short_title"] == RGB_MIRI_SHORT_TITLE:
-            instrument = "MIRI"
+        instrument = panel_info.get("instrument")
 
         exclude_patterns = RGB_FILTERS.get(instrument, {}).get("exclude_patterns", []) if instrument else []
 
         if panel_info.get("is_single_channel"):
             f_info = panel_info["filters"]["ha"]
             data, wcs_header = _find_and_extract_cutout_via_glob(
-                BASE_FITS_PATH, f_info["id"], ra, dec, CUTOUT_SIZE_ARCSEC, f_info["name"],
+                BASE_FITS_PATH, f_info["id"], ra, dec, cutout_size_arcsec, f_info.get("canonical") or f_info["name"],
                 galaxy_name=target_galaxy_name, preferred_path=current_fits or None
             )
             if data is not None:
                 channel_data["ha"] = data
                 data_for_shape_check = data
-                if wcs_header:
-                    try:
-                        current_panel_wcs = WCS(_prepare_jwst_header_for_wcs(wcs_header))
-                        if not current_panel_wcs.has_celestial: current_panel_wcs = None
-                    except Exception as e:
-                        print(f"Error creating WCS for panel {panel_info['short_title']}: {e}")
-                        current_panel_wcs = None
+                current_panel_wcs = _rgb_cutout_wcs_from_header(wcs_header, f_info.get("canonical") or f_info["name"])
             else:
                 panel_all_found = False
         else:
-            r_wcs_header = None
+            channel_cutouts = {}
             for band in ["r", "g", "b"]:
                 f_info = panel_info["filters"][band]
+                band_exclude = [] if str(f_info.get("canonical") or "").upper() == "HA" else exclude_patterns
                 data, temp_wcs_header = _find_and_extract_cutout_via_glob(
-                    BASE_FITS_PATH, f_info["id"], ra, dec, CUTOUT_SIZE_ARCSEC, f_info["name"],
-                    exclude_patterns=exclude_patterns, galaxy_name=target_galaxy_name,
+                    BASE_FITS_PATH, f_info["id"], ra, dec, cutout_size_arcsec, f_info.get("canonical") or f_info["name"],
+                    exclude_patterns=band_exclude, galaxy_name=target_galaxy_name,
                     preferred_path=current_fits or None
                 )
                 if data is not None:
-                    channel_data[band] = data
-                    if band == "r":
-                        data_for_shape_check = data
-                        if temp_wcs_header: r_wcs_header = temp_wcs_header
+                    channel_cutouts[band] = {
+                        "data": data,
+                        "wcs": _rgb_cutout_wcs_from_header(temp_wcs_header, f_info.get("canonical") or f_info["name"]),
+                    }
                 else:
                     panel_all_found = False
                     break
-            if panel_all_found and r_wcs_header:
-                try:
-                    current_panel_wcs = WCS(_prepare_jwst_header_for_wcs(r_wcs_header))
-                    if not current_panel_wcs.has_celestial: current_panel_wcs = None
-                except Exception as e:
-                    print(f"Error creating WCS for panel {panel_info['short_title']} from R-band: {e}")
-                    current_panel_wcs = None
+            if panel_all_found:
+                aligned, ref_wcs = _regrid_rgb_channel_cutouts(channel_cutouts)
+                if aligned is None:
+                    panel_all_found = False
+                    print(f"RGB Cutouts: Failed to regrid panel {panel_info['short_title']}")
+                else:
+                    channel_data.update(aligned)
+                    data_for_shape_check = aligned.get("r")
+                    current_panel_wcs = ref_wcs
 
         panel_wcs_objects[ax_idx] = current_panel_wcs
         all_data_found_flags[panel_info["full_title"]] = panel_all_found
 
-        ax.text(RGB_TITLE_X_POSITION, RGB_TITLE_Y_POSITION, panel_info["short_title"],
-                transform=ax.transAxes, fontsize=RGB_TITLE_FONT_SIZE, color=RGB_TITLE_COLOR,
-                fontweight=RGB_TITLE_FONT_WEIGHT, ha='right', va='top',
-                bbox=dict(facecolor=RGB_TITLE_BBOX_FACECOLOR, alpha=RGB_TITLE_BBOX_ALPHA, edgecolor='none'))
+        if not hide_titles:
+            ax.text(RGB_TITLE_X_POSITION, RGB_TITLE_Y_POSITION, panel_info["short_title"],
+                    transform=ax.transAxes, fontsize=title_font_size_value, color=RGB_TITLE_COLOR,
+                    fontweight=RGB_TITLE_FONT_WEIGHT, ha='right', va='top',
+                    bbox=dict(facecolor=RGB_TITLE_BBOX_FACECOLOR, alpha=RGB_TITLE_BBOX_ALPHA, edgecolor='none'))
 
         if not panel_all_found:
             plot_data_na(ax, title="")
@@ -16411,20 +16883,31 @@ async def generate_rgb_cutouts(request: Request, ra: float, dec: float, catalog_
 
         if panel_info.get("is_single_channel"):
             ha_data = channel_data.get("ha")
-            if ha_data is not None:
-                norm = simple_norm(ha_data, stretch=RGB_HA_STRETCH, percent=RGB_HA_PERCENTILE)
-                ax.imshow(ha_data, origin='lower', cmap=RGB_HA_COLORMAP, norm=norm, aspect=RGB_IMSHOW_ASPECT)
+            if _array_has_finite_pixels(ha_data):
+                try:
+                    norm = simple_norm(ha_data, stretch=RGB_HA_STRETCH, percent=RGB_HA_PERCENTILE)
+                    ax.imshow(ha_data, origin='lower', cmap=RGB_HA_COLORMAP, norm=norm, aspect=RGB_IMSHOW_ASPECT)
+                except Exception as exc:
+                    print(f"RGB Cutouts: H-alpha display failed: {exc}")
+                    plot_data_na(ax, title="")
+            else:
+                print("RGB Cutouts: H-alpha cutout has no finite pixels")
+                plot_data_na(ax, title="")
         else:
             r_data, g_data, b_data = channel_data.get("r"), channel_data.get("g"), channel_data.get("b")
             if r_data is not None and g_data is not None and b_data is not None:
-                if panel_info["short_title"] == RGB_HST_SHORT_TITLE:
-                    rgb_image = create_display_rgb(r_data, g_data, b_data, panel_type="hst", source_index=0)
-                elif panel_info["short_title"] == RGB_NIRCAM_SHORT_TITLE:
-                    rgb_image = create_display_rgb(r_data, g_data, b_data, panel_type="nircam")
-                elif panel_info["short_title"] == RGB_MIRI_SHORT_TITLE:
-                    rgb_image = create_display_rgb(r_data, g_data, b_data, panel_type="miri")
-                else:
-                    rgb_image = create_display_rgb(r_data, g_data, b_data, q_min=RGB_DEFAULT_Q_MIN, q_max=RGB_DEFAULT_Q_MAX)
+                try:
+                    if panel_info.get("panel_id") == "hst":
+                        rgb_image = create_display_rgb(r_data, g_data, b_data, panel_type="hst", source_index=0)
+                    elif panel_info.get("panel_id") == "nircam":
+                        rgb_image = create_display_rgb(r_data, g_data, b_data, panel_type="nircam")
+                    elif panel_info.get("panel_id") == "miri":
+                        rgb_image = create_display_rgb(r_data, g_data, b_data, panel_type="miri")
+                    else:
+                        rgb_image = create_display_rgb(r_data, g_data, b_data, q_min=RGB_DEFAULT_Q_MIN, q_max=RGB_DEFAULT_Q_MAX)
+                except Exception as exc:
+                    print(f"RGB Cutouts: RGB display failed for {panel_info['short_title']}: {exc}")
+                    rgb_image = None
                 if rgb_image is not None:
                     ax.imshow(rgb_image, origin='lower', aspect=RGB_IMSHOW_ASPECT)
                 else:
@@ -16448,7 +16931,7 @@ async def generate_rgb_cutouts(request: Request, ra: float, dec: float, catalog_
                         pixel_scales_deg = proj_plane_pixel_scales(retrieved_wcs)  # degrees/pixel for (y,x)
                         # Use mean of axes to get approx isotropic scale, convert deg->arcsec
                         arcsec_per_pixel = float(((pixel_scales_deg[0] + pixel_scales_deg[1]) / 2.0) * 3600.0)
-                        radius_pixels = max(1.0, float(RGB_MARKER_SIZE) / max(arcsec_per_pixel, 1e-9))
+                        radius_pixels = max(1.0, float(marker_size_arcsec) / max(arcsec_per_pixel, 1e-9))
                     except Exception:
                         # Fallback to a small visible radius if WCS scale not available
                         radius_pixels = 5.0
@@ -16456,7 +16939,7 @@ async def generate_rgb_cutouts(request: Request, ra: float, dec: float, catalog_
                     import matplotlib.patches as mpatches
                     cx, cy = pixel_coords[0], pixel_coords[1]
                     facecolor = mface if mface != 'none' else 'none'
-                    edgecolor = RGB_MARKER_EDGE_COLOR
+                    edgecolor = marker_edge_color_value
                     lw = RGB_MARKER_EDGE_WIDTH
                     sym = (RGB_MARKER_SYMBOL or 'o')
 
@@ -16497,7 +16980,8 @@ async def generate_rgb_cutouts(request: Request, ra: float, dec: float, catalog_
             except Exception as e:
                 print(f"Error plotting RA/Dec marker for {panel_info['short_title']}: {e}")
 
-    plt.tight_layout(pad=RGB_TIGHT_LAYOUT_PAD, w_pad=RGB_TIGHT_LAYOUT_W_PAD, h_pad=RGB_TIGHT_LAYOUT_H_PAD)
+    fig.patch.set_facecolor(RGB_PANEL_BACKGROUND_COLOR)
+    fig.subplots_adjust(left=0.0, right=1.0, bottom=0.0, top=1.0, wspace=0.0, hspace=0.0)
 
     image_dir = Path(IMAGE_DIR)
     image_dir.mkdir(exist_ok=True)
@@ -16511,12 +16995,24 @@ async def generate_rgb_cutouts(request: Request, ra: float, dec: float, catalog_
     filepath = image_dir / filename
 
     try:
-        fig.savefig(str(filepath), dpi=RGB_OUTPUT_DPI)
+        fig.savefig(str(filepath), dpi=RGB_OUTPUT_DPI, facecolor=fig.get_facecolor(), pad_inches=0)
         plt.close(fig)
         print(f"RGB Cutout panel saved to {filepath}")
         url_path = f"/{IMAGE_DIR}/{filename}"
         return JSONResponse(content={"message": "RGB cutouts generated successfully", "url": url_path,
-                                   "filename": filename, "data_found_summary": all_data_found_flags})
+                                   "filename": filename, "data_found_summary": all_data_found_flags,
+                                   "galaxy_name": target_galaxy_name,
+                                   "available_filters": available_filters,
+                                   "selected_filters": selected_filters,
+                                   "filter_labels": filter_labels,
+                                   "panel_order": panel_order_ids,
+                                   "panel_titles": panel_titles,
+                                   "style": {
+                                       "cutout_size": cutout_size_arcsec,
+                                       "marker_size": marker_size_arcsec,
+                                       "marker_edge_color": marker_edge_color_value,
+                                       "title_font_size": title_font_size_value,
+                                   }})
     except Exception as e:
         plt.close(fig)
         print(f"Error saving RGB cutouts plot: {e}")
