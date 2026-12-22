@@ -15921,50 +15921,33 @@ def _find_and_extract_cutout_via_glob(
     galaxy_tokens = build_galaxy_tokens(galaxy_name) if galaxy_name else []
 
     matching_files = []
-    if _NELOURA_IS_COLAB:
-        indexed = _rgb_indexed_fits(base_search_path, galaxy_tokens)
-        for ident in filter_identifiers:
-            ident_lower = ident.lower()
-            for file_path in indexed:
-                filename = os.path.basename(file_path).lower()
-                norm_path = str(file_path).replace("\\", "/").lower()
-                if "/files/uploads/" in norm_path or "/uploads/" in norm_path:
-                    continue
-                if ident_lower not in filename and ident_lower not in norm_path:
-                    continue
-                if any(excl.lower() in filename or excl.lower() in norm_path for excl in exclude_patterns):
-                    continue
-                matching_files.append(file_path)
-        if preferred_path and os.path.isfile(preferred_path):
-            preferred_low = str(preferred_path).replace("\\", "/").lower()
-            if any(ident.lower() in preferred_low for ident in filter_identifiers) and (
-                not galaxy_tokens or any(tok in preferred_low for tok in galaxy_tokens)
-            ):
-                matching_files.insert(0, preferred_path)
-    else:
-        for ident in filter_identifiers:
-            ident_lower = ident.lower()
-            patterns = [tmpl.format(base_dir=base_search_path, needle=ident_lower) for tmpl in RGB_FILE_SEARCH_PATTERNS]
-            for tok in galaxy_tokens:
-                for tmpl in RGB_TOKEN_EXTEND_TEMPLATES:
-                    patterns.append(tmpl.format(base_dir=base_search_path, token=tok, needle=ident_lower))
-
-            for pattern in patterns:
-                found = glob.glob(pattern, recursive=True)
-                if found:
-                    filtered_found = []
-                    for file_path in found:
-                        filename = os.path.basename(file_path).lower()
-                        norm_path = str(file_path).replace('\\', '/').lower()
-                        if '/files/uploads/' in norm_path or '/uploads/' in norm_path:
-                            print(f"Cutout [{display_filter_name}]: Excluding {file_path} (in uploads folder)")
-                            continue
-                        should_exclude = any(excl.lower() in filename or excl.lower() in norm_path for excl in exclude_patterns)
-                        if not should_exclude:
-                            filtered_found.append(file_path)
-                        else:
-                            print(f"Cutout [{display_filter_name}]: Excluding {file_path} (matches exclude pattern)")
-                    matching_files.extend(filtered_found)
+    # Production glob is case-sensitive on Linux, so lowercase needles like
+    # "f148" miss AstroSat files named "NGC0300_F148_...fits". Match the same
+    # way available-filter listing does: walk files and compare in lowercase.
+    indexed = (
+        _rgb_indexed_fits(base_search_path, galaxy_tokens)
+        if _NELOURA_IS_COLAB
+        else _rgb_walk_fits(base_search_path, galaxy_tokens)
+    )
+    for ident in filter_identifiers:
+        ident_lower = ident.lower()
+        for file_path in indexed:
+            filename = os.path.basename(file_path).lower()
+            norm_path = str(file_path).replace("\\", "/").lower()
+            if "/files/uploads/" in norm_path or "/uploads/" in norm_path:
+                continue
+            if ident_lower not in filename and ident_lower not in norm_path:
+                continue
+            if any(excl.lower() in filename or excl.lower() in norm_path for excl in exclude_patterns):
+                print(f"Cutout [{display_filter_name}]: Excluding {file_path} (matches exclude pattern)")
+                continue
+            matching_files.append(file_path)
+    if preferred_path and os.path.isfile(preferred_path):
+        preferred_low = str(preferred_path).replace("\\", "/").lower()
+        if any(ident.lower() in preferred_low for ident in filter_identifiers) and (
+            not galaxy_tokens or any(tok in preferred_low for tok in galaxy_tokens)
+        ):
+            matching_files.insert(0, preferred_path)
 
     # Deduplicate while preserving order
     matching_files = list(dict.fromkeys(matching_files))
