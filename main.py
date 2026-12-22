@@ -16190,10 +16190,15 @@ def _rgb_cutout_available_filters(galaxy_name: str) -> list[dict[str, object]]:
         rel_norm = str(rec.get("rel_norm") or "")
         if galaxy_keys and not _rel_matches_galaxy(rec_rel, rel_norm, galaxy, galaxy_keys):
             continue
-        filters = _filters_in_filename(Path(rec_rel).name)
-        if len(filters) != 1:
+        filename = Path(rec_rel).name
+        filename_lower = filename.lower()
+        filters = _filters_in_filename(filename)
+        if any(token in filename_lower for token in ("ha-img", "ha_img", "halpha", "h-alpha")) or filters == ["HA"]:
+            filter_name = "HA"
+        elif len(filters) == 1:
+            filter_name = _canonicalize_rgb_cutout_filter(filters[0]) or str(filters[0])
+        else:
             continue
-        filter_name = str(filters[0])
         if filter_name in found:
             continue
         found[filter_name] = {
@@ -16204,6 +16209,83 @@ def _rgb_cutout_available_filters(galaxy_name: str) -> list[dict[str, object]]:
     entries = list(found.values())
     entries.sort(key=lambda entry: (float(entry["wavelength"]), str(entry["label"]).lower()))
     return entries
+
+
+RGB_CUTOUT_PANEL_CHANNEL_GROUPS = (
+    ("hst_r", "hst_g", "hst_b"),
+    ("nircam_r", "nircam_g", "nircam_b"),
+    ("miri_r", "miri_g", "miri_b"),
+    ("ha",),
+)
+
+
+def _rgb_cutout_available_filter_names(available_filters) -> list[str]:
+    names: list[str] = []
+    seen: set[str] = set()
+    for entry in available_filters or []:
+        raw = entry.get("filter") if isinstance(entry, dict) else entry
+        name = _canonicalize_rgb_cutout_filter(raw) or str(raw or "").strip()
+        if not name:
+            continue
+        key = name.upper()
+        if key in seen:
+            continue
+        seen.add(key)
+        names.append(name)
+    return names
+
+
+def _rgb_cutout_match_available_filter(canonical, available_names: list[str]) -> str | None:
+    wanted = _canonicalize_rgb_cutout_filter(canonical) or str(canonical or "").strip()
+    if not wanted:
+        return None
+    lookup = {str(name).upper(): name for name in available_names}
+    if wanted.upper() in lookup:
+        return lookup[wanted.upper()]
+    if wanted.upper() in ("F438W", "F435W"):
+        for alias in ("F438W", "F435W"):
+            if alias in lookup:
+                return lookup[alias]
+    return None
+
+
+def _rgb_cutout_restrict_selected_filters(selected_filters, available_filters) -> dict[str, str]:
+    """Keep selected filters only when that galaxy actually has the files."""
+    next_selected = dict(selected_filters or {})
+    available_names = _rgb_cutout_available_filter_names(available_filters)
+    if not available_names:
+        return next_selected
+
+    for group in RGB_CUTOUT_PANEL_CHANNEL_GROUPS:
+        used: set[str] = set()
+        missing: list[str] = []
+        for key in group:
+            matched = _rgb_cutout_match_available_filter(next_selected.get(key), available_names)
+            if matched:
+                next_selected[key] = matched
+                used.add(matched.upper())
+            else:
+                missing.append(key)
+        if not missing:
+            continue
+        unused = [name for name in available_names if name.upper() not in used]
+        pool = unused or list(available_names)
+        if group == ("ha",) and any(name.upper() == "HA" for name in available_names):
+            ranked = ["HA"] + [name for name in pool if name.upper() != "HA"]
+        elif len(group) == 3:
+            ranked = sorted(pool, key=lambda name: _filter_sort_wavelength(name), reverse=True)
+        else:
+            ranked = list(pool)
+        for key in missing:
+            pick = next((name for name in ranked if name.upper() not in used), None)
+            if pick is None and ranked:
+                pick = ranked[0]
+            if not pick:
+                continue
+            next_selected[key] = pick
+            used.add(pick.upper())
+            ranked = [name for name in ranked if name.upper() != pick.upper()] or ranked
+    return next_selected
 
 
 def _rgb_cutout_default_label(canonical: str) -> str:
@@ -16347,7 +16429,7 @@ def _rgb_wcs_needs_align(src_wcs, ref_wcs, shape) -> bool:
 
 
 def _regrid_rgb_channel_cutouts(channel_cutouts: dict) -> tuple[dict | None, object | None]:
-    """Align R/G/B cutouts onto the coarsest pixel grid."""
+    """Align R/G/B cutouts onto the finest pixel grid."""
     bands = ("r", "g", "b")
     prepared = {}
     for band in bands:
@@ -16362,7 +16444,7 @@ def _regrid_rgb_channel_cutouts(channel_cutouts: dict) -> tuple[dict | None, obj
         scale = _rgb_wcs_pixel_scale_arcsec(prepared[band]["wcs"])
         scored.append((scale if scale is not None else -1.0, band))
     known = [item for item in scored if item[0] > 0]
-    ref_band = max(known, key=lambda item: item[0])[1] if known else "r"
+    ref_band = min(known, key=lambda item: item[0])[1] if known else "r"
     ref = prepared[ref_band]
     ref_data = ref["data"]
     ref_wcs = ref["wcs"]
@@ -16400,7 +16482,7 @@ def _regrid_rgb_channel_cutouts(channel_cutouts: dict) -> tuple[dict | None, obj
             aligned[band] = np.array(reprojected, copy=True)
             print(
                 f"RGB regrid: {band}-band {src_data.shape} -> {ref_data.shape} "
-                f"using {ref_band}-band as coarsest grid"
+                f"using {ref_band}-band as finest grid"
             )
         except Exception as exc:
             print(f"RGB regrid failed for {band}-band: {exc}")
@@ -16690,6 +16772,12 @@ async def generate_rgb_cutouts(
             _rgb_cutout_default_label(canonical),
         )
     available_filters = _rgb_cutout_available_filters(target_galaxy_name)
+    selected_filters = _rgb_cutout_restrict_selected_filters(selected_filters, available_filters)
+    for key, canonical in selected_filters.items():
+        filter_labels[key] = _rgb_cutout_override_label(
+            label_overrides.get(key),
+            _rgb_cutout_default_label(canonical),
+        )
     panel_order_ids = _rgb_cutout_panel_order(panel_order)
     panel_titles = _rgb_cutout_panel_titles({
         "hst": hst_title,
@@ -16719,7 +16807,7 @@ async def generate_rgb_cutouts(
         default_choice = canonical == default_canonical or (
             channel_key == "hst_b" and canonical in ("F438W", "F435W") and default_canonical in ("F438W", "F435W")
         )
-        if override_used.get(channel_key) and not default_choice:
+        if not default_choice:
             identifiers = _rgb_cutout_identifiers_for_canonical(canonical)
             display_name = canonical
         else:

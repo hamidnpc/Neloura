@@ -16565,12 +16565,6 @@ function rgbCutoutAvailableFilterOptions(availableFilters, selectedFilters) {
             label: (entry && entry.label) ? String(entry.label) : rgbCutoutFilterLabel(filterName)
         });
     });
-    Object.values(selectedFilters || {}).forEach((filterName) => {
-        const value = String(filterName || '').trim();
-        if (!value || seen.has(value)) return;
-        seen.add(value);
-        options.push({ filter: value, label: rgbCutoutFilterLabel(value) });
-    });
     return options;
 }
 
@@ -17054,13 +17048,9 @@ function displayRgbCutoutImage(imageUrl, filename, dataFoundSummary, titleText =
                 option.textContent = optionInfo.label;
                 select.appendChild(option);
             });
-            if (selectedValue && !Array.from(select.options).some((option) => option.value === selectedValue)) {
-                const option = document.createElement('option');
-                option.value = selectedValue;
-                option.textContent = rgbCutoutFilterLabel(selectedValue);
-                select.appendChild(option);
+            if (selectedValue && Array.from(select.options).some((option) => option.value === selectedValue)) {
+                select.value = selectedValue;
             }
-            if (selectedValue) select.value = selectedValue;
             select.addEventListener('change', () => {
                 if (rgbCutoutRegenInFlight || !rgbCutoutPopupState) return;
                 rgbCutoutPopupState.selectedFilters[control.key] = select.value;
