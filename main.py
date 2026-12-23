@@ -401,8 +401,10 @@ RGB_FILTERS = {
         "BLUE": (["f770w", "770", "miri_f770w"], "F770W"),
         "exclude_patterns": ["ha-img", "ha_img"]  # Exclude H-alpha composite files
     },
-    "HA": (['ha',"halpha", "f657n", "f658n", "f656n"], "H-alpha")  # Removed "ha" from the list
+    "HA": (["ha-img", "ha_img", "halpha", "h-alpha", "f657n", "f658n", "f656n"], "H-alpha")
 }
+# Bare "ha" must not be used as a filename needle: it matches every PHANGS path.
+RGB_HA_FILE_IDENTIFIERS = ["ha-img", "ha_img", "halpha", "h-alpha", "f657n", "f658n", "f656n"]
 
 TILE_CACHE_MAX_SIZE = int(os.getenv('TILE_CACHE_MAX_SIZE', '300'))
 SED_HST_FILTERS = ['F275W', 'F336W', 'F438W', 'F555W', 'F814W']
@@ -15903,6 +15905,9 @@ def _find_and_extract_cutout_via_glob(
 
     if exclude_patterns is None:
         exclude_patterns = []
+    ha_search = str(display_filter_name or "").strip().upper() in {"HA", "H-ALPHA", "HALPHA"}
+    if ha_search:
+        filter_identifiers = _rgb_sanitize_ha_identifiers(filter_identifiers)
 
     def build_galaxy_tokens(name: str) -> list[str]:
         if not name:
@@ -15954,15 +15959,24 @@ def _find_and_extract_cutout_via_glob(
                     continue
                 if ident_lower not in filename and ident_lower not in norm_path:
                     continue
+                if ha_search and not _rgb_is_ha_map_file(file_path):
+                    continue
                 if any(excl.lower() in filename or excl.lower() in norm_path for excl in exclude_patterns):
                     print(f"Cutout [{display_filter_name}]: Excluding {file_path} (matches exclude pattern)")
                     continue
                 matching_files.append(file_path)
+        if ha_search:
+            matching_files.sort(
+                key=lambda path: (
+                    0 if any(token in os.path.basename(path).lower() for token in ("ha-img", "ha_img")) else 1,
+                    path.lower(),
+                )
+            )
     if preferred_path and os.path.isfile(preferred_path):
         preferred_low = str(preferred_path).replace("\\", "/").lower()
         if any(ident.lower() in preferred_low for ident in filter_identifiers) and (
             not galaxy_tokens or any(tok in preferred_low for tok in galaxy_tokens)
-        ):
+        ) and (not ha_search or _rgb_is_ha_map_file(preferred_path)):
             matching_files.insert(0, preferred_path)
 
     # Deduplicate while preserving order
@@ -16164,6 +16178,24 @@ def _rgb_cutout_default_identifiers(canonical: str) -> list[str]:
     return list(dict.fromkeys(identifiers))
 
 
+def _rgb_sanitize_ha_identifiers(identifiers: list[str] | None) -> list[str]:
+    cleaned: list[str] = []
+    for item in list(identifiers or []) + list(RGB_HA_FILE_IDENTIFIERS):
+        token = str(item or "").strip().lower()
+        if not token or token in {"ha", "hα"}:
+            continue
+        cleaned.append(token)
+    return list(dict.fromkeys(cleaned))
+
+
+def _rgb_is_ha_map_file(path_or_name: str) -> bool:
+    text = str(path_or_name or "").replace("\\", "/").lower()
+    name = os.path.basename(text)
+    if any(token in text for token in ("env-mask", "env_mask", "/masks/", "_mask_", "_mask.")):
+        return False
+    return any(token in name for token in RGB_HA_FILE_IDENTIFIERS)
+
+
 def _rgb_cutout_identifiers_for_canonical(canonical: str) -> list[str]:
     wanted = _canonicalize_rgb_cutout_filter(canonical) or str(canonical or "").strip()
     identifiers: list[str] = []
@@ -16173,7 +16205,8 @@ def _rgb_cutout_identifiers_for_canonical(canonical: str) -> list[str]:
     if wanted == "HA":
         ha_ids, _display = _rgb_filters_entry_parts(RGB_FILTERS.get("HA"), "H-alpha")
         identifiers.extend(ha_ids)
-        identifiers.extend(["halpha", "ha-img", "ha_img", "f657n", "f658n", "f656n"])
+        identifiers.extend(RGB_HA_FILE_IDENTIFIERS)
+        return _rgb_sanitize_ha_identifiers(identifiers)
     if wanted:
         identifiers.append(str(wanted).lower())
     return list(dict.fromkeys(item for item in identifiers if item))
@@ -16959,6 +16992,8 @@ async def generate_rgb_cutouts(
         else:
             identifiers = default_ids
             display_name = default_name
+        if str(canonical or "").upper() == "HA" or channel_key == "ha":
+            identifiers = _rgb_sanitize_ha_identifiers(identifiers)
         is_muse = str(canonical or "").upper() == "MUSE"
         return {
             "id": identifiers,
