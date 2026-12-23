@@ -15890,6 +15890,8 @@ def _find_and_extract_cutout_via_glob(
     exclude_patterns: list[str] = None,
     galaxy_name: str | None = None,
     preferred_path: str | None = None,
+    hdu_index: int | None = None,
+    muse_file: bool = False,
 ):
     """
     Finds a FITS file using glob patterns and extracts cutout data.
@@ -15929,19 +15931,33 @@ def _find_and_extract_cutout_via_glob(
         if _NELOURA_IS_COLAB
         else _rgb_walk_fits(base_search_path, galaxy_tokens)
     )
-    for ident in filter_identifiers:
-        ident_lower = ident.lower()
+    if muse_file:
         for file_path in indexed:
             filename = os.path.basename(file_path).lower()
             norm_path = str(file_path).replace("\\", "/").lower()
             if "/files/uploads/" in norm_path or "/uploads/" in norm_path:
                 continue
-            if ident_lower not in filename and ident_lower not in norm_path:
+            if not _rgb_is_muse_file(file_path):
                 continue
             if any(excl.lower() in filename or excl.lower() in norm_path for excl in exclude_patterns):
                 print(f"Cutout [{display_filter_name}]: Excluding {file_path} (matches exclude pattern)")
                 continue
             matching_files.append(file_path)
+        matching_files.sort(key=lambda path: (0 if "_maps" in os.path.basename(path).lower() else 1, path.lower()))
+    else:
+        for ident in filter_identifiers:
+            ident_lower = ident.lower()
+            for file_path in indexed:
+                filename = os.path.basename(file_path).lower()
+                norm_path = str(file_path).replace("\\", "/").lower()
+                if "/files/uploads/" in norm_path or "/uploads/" in norm_path:
+                    continue
+                if ident_lower not in filename and ident_lower not in norm_path:
+                    continue
+                if any(excl.lower() in filename or excl.lower() in norm_path for excl in exclude_patterns):
+                    print(f"Cutout [{display_filter_name}]: Excluding {file_path} (matches exclude pattern)")
+                    continue
+                matching_files.append(file_path)
     if preferred_path and os.path.isfile(preferred_path):
         preferred_low = str(preferred_path).replace("\\", "/").lower()
         if any(ident.lower() in preferred_low for ident in filter_identifiers) and (
@@ -15976,7 +15992,13 @@ def _find_and_extract_cutout_via_glob(
         try:
             with fits.open(fits_file_path) as hdul:
                 any_image_hdu = False
-                for hdu_idx, hdu in enumerate(hdul):
+                if hdu_index is None:
+                    hdu_indices = range(len(hdul))
+                else:
+                    requested_hdu = int(hdu_index)
+                    hdu_indices = [requested_hdu] if 0 <= requested_hdu < len(hdul) else []
+                for hdu_idx in hdu_indices:
+                    hdu = hdul[hdu_idx]
                     if hdu.data is None or not hasattr(hdu.data, 'shape') or len(hdu.data.shape) < 2:
                         continue
                     any_image_hdu = True
@@ -16157,6 +16179,99 @@ def _rgb_cutout_identifiers_for_canonical(canonical: str) -> list[str]:
     return list(dict.fromkeys(item for item in identifiers if item))
 
 
+def _rgb_is_muse_file(path_or_name: str) -> bool:
+    text = str(path_or_name or "").replace("\\", "/").lower()
+    name = os.path.basename(text)
+    if "muse" in text:
+        return True
+    if name.endswith(("_maps.fits", "_maps.fits.gz")) or "_maps." in name:
+        return True
+    if "logcube" in name:
+        return True
+    return False
+
+
+def _rgb_muse_image_hdus(fits_path: str) -> list[dict[str, object]]:
+    hdus: list[dict[str, object]] = []
+    try:
+        with fits.open(fits_path, memmap=True, lazy_load_hdus=True, do_not_scale_image_data=True) as hdul:
+            for index, hdu in enumerate(hdul):
+                header = getattr(hdu, "header", None)
+                if header is None:
+                    continue
+                try:
+                    naxis = int(header.get("NAXIS") or 0)
+                except Exception:
+                    naxis = 0
+                if naxis < 2:
+                    continue
+                extname = str(header.get("EXTNAME") or "").strip()
+                if not extname:
+                    extname = "PRIMARY" if index == 0 else f"HDU {index}"
+                hdus.append({
+                    "index": index,
+                    "name": extname,
+                    "naxis": naxis,
+                })
+    except Exception as exc:
+        print(f"RGB Cutouts: could not read MUSE HDUs from {fits_path}: {exc}")
+    return hdus
+
+
+def _rgb_muse_default_hdu(hdus: list[dict[str, object]], prefer_ha: bool = False) -> int | None:
+    if not hdus:
+        return None
+    named = [(entry, str(entry.get("name") or "").upper()) for entry in hdus]
+    if prefer_ha:
+        for entry, name in named:
+            if "HA6562" in name and "FLUX" in name and "ERR" not in name:
+                return int(entry["index"])
+        for entry, name in named:
+            if "HA" in name and "FLUX" in name and "ERR" not in name:
+                return int(entry["index"])
+    for entry, name in named:
+        if name.endswith("_FLUX") and "ERR" not in name and int(entry.get("naxis") or 0) == 2:
+            return int(entry["index"])
+    for entry in hdus:
+        if int(entry.get("naxis") or 0) == 2:
+            return int(entry["index"])
+    return int(hdus[0]["index"])
+
+
+def _rgb_cutout_muse_info(galaxy_name: str) -> dict[str, object] | None:
+    galaxy = str(galaxy_name or "").strip()
+    if not galaxy or galaxy.lower() in ("unknown", "unknowngalaxy"):
+        return None
+    galaxy_keys = _open_rgb_galaxy_variants(galaxy)
+    matches: list[str] = []
+    for rec in _open_rgb_file_index():
+        rec_rel = str(rec.get("rel") or "")
+        rel_lower = str(rec.get("rel_lower") or "")
+        if any(token in rel_lower for token in _GALAXY_FILTER_SKIP_TOKENS):
+            continue
+        if "/uploads/" in f"/{rel_lower}":
+            continue
+        rel_norm = str(rec.get("rel_norm") or "")
+        if galaxy_keys and not _rel_matches_galaxy(rec_rel, rel_norm, galaxy, galaxy_keys):
+            continue
+        full_path = str(Path(FILES_DIRECTORY) / rec_rel)
+        if _rgb_is_muse_file(rec_rel) or _rgb_is_muse_file(full_path):
+            matches.append(full_path)
+    if not matches:
+        return None
+    matches.sort(key=lambda path: (0 if "_maps" in os.path.basename(path).lower() else 1, path.lower()))
+    chosen = matches[0]
+    hdus = _rgb_muse_image_hdus(chosen)
+    if not hdus:
+        return None
+    return {
+        "path": chosen,
+        "hdus": hdus,
+        "default_hdu": _rgb_muse_default_hdu(hdus),
+        "ha_hdu": _rgb_muse_default_hdu(hdus, prefer_ha=True),
+    }
+
+
 def _rgb_cutout_available_filters(galaxy_name: str) -> list[dict[str, object]]:
     galaxy = str(galaxy_name or "").strip()
     if not galaxy or galaxy.lower() in ("unknown", "unknowngalaxy"):
@@ -16188,6 +16303,16 @@ def _rgb_cutout_available_filters(galaxy_name: str) -> list[dict[str, object]]:
             "filter": filter_name,
             "label": "H-alpha" if filter_name == "HA" else filter_name,
             "wavelength": _filter_sort_wavelength(filter_name),
+        }
+    muse_info = _rgb_cutout_muse_info(galaxy)
+    if muse_info and "MUSE" not in found:
+        found["MUSE"] = {
+            "filter": "MUSE",
+            "label": "MUSE",
+            "wavelength": 0.65,
+            "hdus": muse_info["hdus"],
+            "default_hdu": muse_info["default_hdu"],
+            "ha_hdu": muse_info["ha_hdu"],
         }
     entries = list(found.values())
     entries.sort(key=lambda entry: (float(entry["wavelength"]), str(entry["label"]).lower()))
@@ -16490,6 +16615,16 @@ async def generate_rgb_cutouts(
     miri_g: str | None = Query(None),
     miri_b: str | None = Query(None),
     ha: str | None = Query(None),
+    hst_r_hdu: int | None = Query(None),
+    hst_g_hdu: int | None = Query(None),
+    hst_b_hdu: int | None = Query(None),
+    nircam_r_hdu: int | None = Query(None),
+    nircam_g_hdu: int | None = Query(None),
+    nircam_b_hdu: int | None = Query(None),
+    miri_r_hdu: int | None = Query(None),
+    miri_g_hdu: int | None = Query(None),
+    miri_b_hdu: int | None = Query(None),
+    ha_hdu: int | None = Query(None),
     hst_r_label: str | None = Query(None),
     hst_g_label: str | None = Query(None),
     hst_b_label: str | None = Query(None),
@@ -16761,6 +16896,34 @@ async def generate_rgb_cutouts(
             label_overrides.get(key),
             _rgb_cutout_default_label(canonical),
         )
+    muse_entry = next((entry for entry in available_filters if str(entry.get("filter") or "").upper() == "MUSE"), None)
+    muse_hdus = list(muse_entry.get("hdus") or []) if isinstance(muse_entry, dict) else []
+    muse_hdu_indexes = {int(entry.get("index")) for entry in muse_hdus if isinstance(entry, dict) and entry.get("index") is not None}
+    requested_hdus = {
+        "hst_r": hst_r_hdu,
+        "hst_g": hst_g_hdu,
+        "hst_b": hst_b_hdu,
+        "nircam_r": nircam_r_hdu,
+        "nircam_g": nircam_g_hdu,
+        "nircam_b": nircam_b_hdu,
+        "miri_r": miri_r_hdu,
+        "miri_g": miri_g_hdu,
+        "miri_b": miri_b_hdu,
+        "ha": ha_hdu,
+    }
+    selected_hdus: dict[str, int] = {}
+    for key, canonical in selected_filters.items():
+        if str(canonical or "").upper() != "MUSE":
+            continue
+        requested = requested_hdus.get(key)
+        if requested is not None and int(requested) in muse_hdu_indexes:
+            selected_hdus[key] = int(requested)
+            continue
+        default_hdu = None
+        if isinstance(muse_entry, dict):
+            default_hdu = muse_entry.get("ha_hdu") if key == "ha" else muse_entry.get("default_hdu")
+        if default_hdu is not None:
+            selected_hdus[key] = int(default_hdu)
     panel_order_ids = _rgb_cutout_panel_order(panel_order)
     panel_titles = _rgb_cutout_panel_titles({
         "hst": hst_title,
@@ -16796,11 +16959,14 @@ async def generate_rgb_cutouts(
         else:
             identifiers = default_ids
             display_name = default_name
+        is_muse = str(canonical or "").upper() == "MUSE"
         return {
             "id": identifiers,
             "name": display_name,
             "canonical": canonical,
             "label": filter_labels.get(channel_key) or _rgb_cutout_default_label(canonical),
+            "muse": is_muse,
+            "hdu": selected_hdus.get(channel_key) if is_muse else None,
         }
 
     hst_filters = RGB_FILTERS.get("HST", {}) if isinstance(RGB_FILTERS, dict) else {}
@@ -16902,7 +17068,8 @@ async def generate_rgb_cutouts(
             f_info = panel_info["filters"]["ha"]
             data, wcs_header = _find_and_extract_cutout_via_glob(
                 BASE_FITS_PATH, f_info["id"], ra, dec, cutout_size_arcsec, f_info.get("canonical") or f_info["name"],
-                galaxy_name=target_galaxy_name, preferred_path=current_fits or None
+                galaxy_name=target_galaxy_name, preferred_path=current_fits or None,
+                hdu_index=f_info.get("hdu"), muse_file=bool(f_info.get("muse"))
             )
             if data is not None:
                 channel_data["ha"] = data
@@ -16918,7 +17085,8 @@ async def generate_rgb_cutouts(
                 data, temp_wcs_header = _find_and_extract_cutout_via_glob(
                     BASE_FITS_PATH, f_info["id"], ra, dec, cutout_size_arcsec, f_info.get("canonical") or f_info["name"],
                     exclude_patterns=band_exclude, galaxy_name=target_galaxy_name,
-                    preferred_path=current_fits or None
+                    preferred_path=current_fits or None,
+                    hdu_index=f_info.get("hdu"), muse_file=bool(f_info.get("muse"))
                 )
                 if data is not None:
                     channel_cutouts[band] = {
@@ -17075,6 +17243,7 @@ async def generate_rgb_cutouts(
                                    "galaxy_name": target_galaxy_name,
                                    "available_filters": available_filters,
                                    "selected_filters": selected_filters,
+                                   "selected_hdus": selected_hdus,
                                    "filter_labels": filter_labels,
                                    "panel_order": panel_order_ids,
                                    "panel_titles": panel_titles,

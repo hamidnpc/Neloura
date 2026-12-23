@@ -16571,9 +16571,38 @@ function rgbCutoutAvailableFilterOptions(availableFilters, selectedFilters) {
 function setRgbCutoutDropdownsDisabled(disabled) {
     const popup = document.getElementById('rgb-cutout-popup');
     if (!popup) return;
-    popup.querySelectorAll('select[data-rgb-filter-key], input[data-rgb-cutout-control], input[data-rgb-panel-title]').forEach((control) => {
+    popup.querySelectorAll('select[data-rgb-filter-key], select[data-rgb-hdu-key], input[data-rgb-cutout-control], input[data-rgb-panel-title]').forEach((control) => {
         control.disabled = !!disabled;
     });
+}
+
+function rgbCutoutMuseFilterEntry(availableFilters) {
+    return (Array.isArray(availableFilters) ? availableFilters : []).find((entry) => {
+        const filterName = String((entry && (entry.filter || entry.label)) || entry || '').trim();
+        return filterName.toUpperCase() === 'MUSE';
+    }) || null;
+}
+
+function rgbCutoutDefaultHduForKey(key, availableFilters, selectedHdus) {
+    const muse = rgbCutoutMuseFilterEntry(availableFilters);
+    if (!muse) return null;
+    const existing = selectedHdus && selectedHdus[key];
+    if (existing != null && Number.isFinite(Number(existing))) return Number(existing);
+    if (key === 'ha' && muse.ha_hdu != null && Number.isFinite(Number(muse.ha_hdu))) return Number(muse.ha_hdu);
+    if (muse.default_hdu != null && Number.isFinite(Number(muse.default_hdu))) return Number(muse.default_hdu);
+    const first = Array.isArray(muse.hdus) && muse.hdus[0] ? muse.hdus[0].index : null;
+    return first == null || !Number.isFinite(Number(first)) ? null : Number(first);
+}
+
+function rgbCutoutNormalizeSelectedHdus(selectedFilters, availableFilters, selectedHdus) {
+    const next = {};
+    RGB_CUTOUT_FILTER_CONTROLS.forEach((control) => {
+        const selected = String((selectedFilters || {})[control.key] || '').trim().toUpperCase();
+        if (selected !== 'MUSE') return;
+        const hdu = rgbCutoutDefaultHduForKey(control.key, availableFilters, selectedHdus);
+        if (hdu != null) next[control.key] = hdu;
+    });
+    return next;
 }
 
 function rgbCutoutPanelById(panelId) {
@@ -16618,7 +16647,8 @@ function rgbCutoutPopupOverrides() {
         filterLabels: rgbCutoutPopupState.filterLabels,
         style: rgbCutoutPopupState.style,
         panelOrder: rgbCutoutPopupState.panelOrder,
-        panelTitles: rgbCutoutPopupState.panelTitles
+        panelTitles: rgbCutoutPopupState.panelTitles,
+        selectedHdus: rgbCutoutPopupState.selectedHdus
     };
 }
 
@@ -16665,15 +16695,21 @@ function rgbCutoutBuildEndpointUrl(ra, dec, catalogName, galaxyName, selectedFil
     if (galaxyName && galaxyName !== "UnknownGalaxy") {
         endpointUrl += `&galaxy_name=${encodeURIComponent(galaxyName)}`;
     }
+    const overrideState = popupOverrides && typeof popupOverrides === 'object' ? popupOverrides : {};
     if (selectedFilters && typeof selectedFilters === 'object') {
         RGB_CUTOUT_FILTER_CONTROLS.forEach((control) => {
             const value = selectedFilters[control.key];
             if (value) {
                 endpointUrl += `&${encodeURIComponent(control.key)}=${encodeURIComponent(value)}`;
             }
+            const selectedHdus = overrideState.selectedHdus && typeof overrideState.selectedHdus === 'object'
+                ? overrideState.selectedHdus
+                : {};
+            if (String(value || '').trim().toUpperCase() === 'MUSE' && selectedHdus[control.key] != null) {
+                endpointUrl += `&${encodeURIComponent(control.key + '_hdu')}=${encodeURIComponent(selectedHdus[control.key])}`;
+            }
         });
     }
-    const overrideState = popupOverrides && typeof popupOverrides === 'object' ? popupOverrides : {};
     const style = overrideState.style && typeof overrideState.style === 'object' ? overrideState.style : {};
     if (style.cutout_size != null && style.cutout_size !== '') {
         endpointUrl += `&cutout_size=${encodeURIComponent(style.cutout_size)}`;
@@ -16803,6 +16839,7 @@ async function fetchRgbCutouts(ra, dec, catalogName, galaxyName = "UnknownGalaxy
                 galaxyName: data.galaxy_name || galaxyName,
                 selectedFilters: data.selected_filters || selectedFilters || {},
                 availableFilters: data.available_filters || [],
+                selectedHdus: data.selected_hdus || overrideState.selectedHdus || {},
                 filterLabels: data.filter_labels || filterLabels,
                 style: data.style || style,
                 panelOrder: data.panel_order || overrideState.panelOrder,
@@ -16867,6 +16904,7 @@ function displayRgbCutoutImage(imageUrl, filename, dataFoundSummary, titleText =
         galaxyName: meta.galaxyName || "UnknownGalaxy",
         selectedFilters: Object.assign({}, meta.selectedFilters || {}),
         availableFilters: Array.isArray(meta.availableFilters) ? meta.availableFilters.slice() : [],
+        selectedHdus: rgbCutoutNormalizeSelectedHdus(meta.selectedFilters || {}, meta.availableFilters || [], meta.selectedHdus || {}),
         filterLabels: rgbCutoutDefaultFilterLabels(meta.selectedFilters || {}, meta.filterLabels || {}),
         style: rgbCutoutNormalizeStyle(meta.style),
         panelOrder: rgbCutoutNormalizePanelOrder(meta.panelOrder),
@@ -17054,9 +17092,59 @@ function displayRgbCutoutImage(imageUrl, filename, dataFoundSummary, titleText =
             select.addEventListener('change', () => {
                 if (rgbCutoutRegenInFlight || !rgbCutoutPopupState) return;
                 rgbCutoutPopupState.selectedFilters[control.key] = select.value;
+                if (String(select.value || '').trim().toUpperCase() === 'MUSE') {
+                    const nextHdu = rgbCutoutDefaultHduForKey(
+                        control.key,
+                        rgbCutoutPopupState.availableFilters,
+                        rgbCutoutPopupState.selectedHdus
+                    );
+                    if (nextHdu != null) rgbCutoutPopupState.selectedHdus[control.key] = nextHdu;
+                } else if (rgbCutoutPopupState.selectedHdus) {
+                    delete rgbCutoutPopupState.selectedHdus[control.key];
+                }
                 regenerateRgbCutoutPopup();
             });
             wrap.appendChild(select);
+            if (String(selectedValue || '').trim().toUpperCase() === 'MUSE') {
+                const muse = rgbCutoutMuseFilterEntry(rgbCutoutPopupState.availableFilters);
+                const hdus = muse && Array.isArray(muse.hdus) ? muse.hdus : [];
+                const hduSelect = document.createElement('select');
+                hduSelect.dataset.rgbHduKey = control.key;
+                hduSelect.title = 'MUSE HDU';
+                Object.assign(hduSelect.style, {
+                    width: '100%',
+                    gridColumn: '1 / -1',
+                    background: RGB_CUTOUT_UI_BG,
+                    color: RGB_CUTOUT_UI_TEXT,
+                    border: RGB_CUTOUT_UI_BORDER,
+                    borderRadius: '8px',
+                    padding: '4px 6px',
+                    fontSize: '12px',
+                    fontFamily: RGB_CUTOUT_UI_FONT,
+                    minWidth: '0'
+                });
+                hdus.forEach((hdu) => {
+                    const option = document.createElement('option');
+                    option.value = String(hdu.index);
+                    const hduName = String(hdu.name || '').trim();
+                    option.textContent = hduName ? `HDU ${hdu.index}: ${hduName}` : `HDU ${hdu.index}`;
+                    hduSelect.appendChild(option);
+                });
+                const selectedHdu = rgbCutoutDefaultHduForKey(
+                    control.key,
+                    rgbCutoutPopupState.availableFilters,
+                    rgbCutoutPopupState.selectedHdus
+                );
+                if (selectedHdu != null && Array.from(hduSelect.options).some((option) => option.value === String(selectedHdu))) {
+                    hduSelect.value = String(selectedHdu);
+                }
+                hduSelect.addEventListener('change', () => {
+                    if (rgbCutoutRegenInFlight || !rgbCutoutPopupState) return;
+                    rgbCutoutPopupState.selectedHdus[control.key] = Number(hduSelect.value);
+                    regenerateRgbCutoutPopup();
+                });
+                wrap.appendChild(hduSelect);
+            }
             column.appendChild(wrap);
         });
         filterBar.appendChild(column);
